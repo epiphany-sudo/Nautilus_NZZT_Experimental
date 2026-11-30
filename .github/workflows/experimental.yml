@@ -1,4 +1,4 @@
-name: Experimental Auto Build (26300.xxxxx) & Cloudflare R2 Sync
+name: Experimental Auto Build (26300.xxxxx) & Google Drive Sync
 
 on:
   schedule:
@@ -64,15 +64,15 @@ on:
         type: boolean
         default: false
       delete_old_isos:
-        description: "Auto-delete older .iso files on R2 to stay under 10 GB free tier (keeps all folders, reports, and sha256)"
+        description: "Auto-delete older .iso files on Google Drive (default false for 5TB Drive)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  build-and-upload-r2:
+  build-and-upload-gdrive:
     runs-on: windows-latest
     timeout-minutes: 240
 
@@ -80,13 +80,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure rclone for Cloudflare R2
+      - name: Configure rclone for Google Drive
+        id: setup_rclone
         env:
-          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          GDRIVE_ROOT_FOLDER: ${{ secrets.GDRIVE_ROOT_FOLDER }}
         shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) {
+              throw "Secret RCLONE_CONF is empty. Please add your rclone.conf content to GitHub Repository Secrets."
+          }
+
           $rcloneDir = "C:\Tools\rclone"
           New-Item -ItemType Directory -Force -Path $rcloneDir | Out-Null
           $zipPath = Join-Path $rcloneDir "rclone.zip"
@@ -98,18 +102,28 @@ jobs:
 
           $cfgDir = Join-Path $env:APPDATA "rclone"
           New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-          $cfgLines = @(
-            '[r2]',
-            'type = s3',
-            'provider = Cloudflare',
-            "access_key_id = $($env:R2_ACCESS_KEY_ID)",
-            "secret_access_key = $($env:R2_SECRET_ACCESS_KEY)",
-            "endpoint = https://$($env:R2_ACCOUNT_ID).r2.cloudflarestorage.com",
-            'acl = private',
-            'no_check_bucket = true'
-          )
-          [System.IO.File]::WriteAllLines((Join-Path $cfgDir "rclone.conf"), $cfgLines, (New-Object System.Text.UTF8Encoding $false))
-          rclone version
+          [System.IO.File]::WriteAllText((Join-Path $cfgDir "rclone.conf"), $env:RCLONE_CONF, (New-Object System.Text.UTF8Encoding $false))
+
+          $remotes = @(rclone listremotes | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+          if ($remotes.Count -eq 0) {
+              throw "No valid remote found inside RCLONE_CONF."
+          }
+          $remote = if ($remotes -contains "gdrive:") { "gdrive:" } else { $remotes[0] }
+          $rootFolder = if (-not [string]::IsNullOrWhiteSpace($env:GDRIVE_ROOT_FOLDER)) {
+              $env:GDRIVE_ROOT_FOLDER.Trim().Trim('/')
+          } else {
+              "Nautilus_Experimental"
+          }
+
+          # Verify Google Drive connection & ensure root folder exists
+          rclone mkdir "${remote}${rootFolder}"
+          if ($LASTEXITCODE -ne 0) {
+              throw "Failed to connect to Google Drive remote '$remote'. Check RCLONE_CONF token validity."
+          }
+
+          Write-Host "Connected Google Drive target: ${remote}${rootFolder}"
+          "remote=$remote"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "root_folder=$rootFolder"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Check UUP dump (Windows 11 26H2 Build 26300.xxxxx) & Script VERSION
         id: check_build
@@ -263,20 +277,22 @@ jobs:
           Set-Location C:\
           Remove-Item -LiteralPath $uupDir -Recurse -Force -ErrorAction SilentlyContinue
 
-      - name: Compute R2 date folder & incremental _buildN ISO filename
-        id: r2_naming
+      - name: Compute Google Drive date folder & incremental _buildN ISO filename
+        id: gdrive_naming
         if: steps.check_build.outputs.should_build == 'true'
         shell: pwsh
         run: |
-          $bucket     = "${{ secrets.R2_BUCKET_NAME }}"
+          $remote     = "${{ steps.setup_rclone.outputs.remote }}"
+          $rootFolder = "${{ steps.setup_rclone.outputs.root_folder }}"
           $shortBuild = "${{ steps.check_build.outputs.short_build }}"
+          $remoteBase = "${remote}${rootFolder}"
 
           # Format current date in Vietnam timezone (UTC+7), e.g. 1-12-2026
           $vnTime   = (Get-Date).ToUniversalTime().AddHours(7)
           $dateBase = "{0}-{1}-{2}" -f $vnTime.Day, $vnTime.Month, $vnTime.Year
 
-          # Inspect existing top-level folders on R2 to compute today's folder index
-          $existingDirs = @(rclone lsf "r2:$bucket" --dirs-only 2>$null | ForEach-Object { $_.TrimEnd('/') })
+          # Inspect existing dated folders on Google Drive to compute today's folder index
+          $existingDirs = @(rclone lsf "$remoteBase" --dirs-only 2>$null | ForEach-Object { $_.TrimEnd('/') })
           $targetFolder = $dateBase
           if ($existingDirs -contains $dateBase) {
               $maxIdx      = 0
@@ -290,10 +306,10 @@ jobs:
               $targetFolder = "$dateBase - $($maxIdx + 1)"
           }
 
-          # Scan all historical files (.iso, .report.txt, .sha256) so purging old ISOs never resets _buildN
-          $allR2Files  = @(rclone lsf "r2:$bucket" --recursive --files-only 2>$null)
-          $maxBuildNum = 0
-          foreach ($f in $allR2Files) {
+          # Scan all historical files (.iso, .report.txt, .sha256) so _buildN always increments cleanly
+          $allDriveFiles = @(rclone lsf "$remoteBase" --recursive --files-only 2>$null)
+          $maxBuildNum   = 0
+          foreach ($f in $allDriveFiles) {
               $leaf = Split-Path $f -Leaf
               if ($leaf -match '^nautilus_experimental_build(\d+)_.*\.iso(?:\.report\.txt|\.sha256)?$') {
                   $bNum = [int]$Matches[1]
@@ -303,19 +319,19 @@ jobs:
           $nextBuildNum = $maxBuildNum + 1
           $isoFileName  = "nautilus_experimental_build${nextBuildNum}_${shortBuild}.iso"
 
-          Write-Host "R2 Target Folder : $targetFolder"
-          Write-Host "R2 ISO File Name : $isoFileName"
+          Write-Host "Google Drive Folder : $rootFolder/$targetFolder"
+          Write-Host "ISO File Name       : $isoFileName"
 
-          "r2_folder=$targetFolder"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "iso_filename=$isoFileName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "build_num=$nextBuildNum"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "drive_folder=$targetFolder" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "iso_filename=$isoFileName"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_num=$nextBuildNum"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Run PastelPink Nautilus Experimental Builder (CLI AutoRun)
         if: steps.check_build.outputs.should_build == 'true'
         shell: powershell
         run: |
           $scriptVer   = "${{ steps.check_build.outputs.script_version }}"
-          $isoFileName = "${{ steps.r2_naming.outputs.iso_filename }}"
+          $isoFileName = "${{ steps.gdrive_naming.outputs.iso_filename }}"
           $wimIndex    = if ("${{ inputs.wim_index }}")   { "${{ inputs.wim_index }}" }   else { "1" }
           $compression = if ("${{ inputs.compression }}") { "${{ inputs.compression }}" } else { "1" }
           $browser     = if ("${{ inputs.browser }}")     { "${{ inputs.browser }}" }     else { "1" }
@@ -345,42 +361,38 @@ jobs:
 
           Remove-Item -LiteralPath "C:\BaseWindows.iso" -Force -ErrorAction SilentlyContinue
 
-      - name: Upload ISO + Report + SHA256 to Cloudflare R2 & Purge Old ISOs
+      - name: Upload ISO + Report + SHA256 to Google Drive
         if: steps.check_build.outputs.should_build == 'true'
         shell: pwsh
         run: |
-          $bucket      = "${{ secrets.R2_BUCKET_NAME }}"
-          $r2Folder    = "${{ steps.r2_naming.outputs.r2_folder }}"
-          $isoFileName = "${{ steps.r2_naming.outputs.iso_filename }}"
+          $remote      = "${{ steps.setup_rclone.outputs.remote }}"
+          $rootFolder  = "${{ steps.setup_rclone.outputs.root_folder }}"
+          $driveFolder = "${{ steps.gdrive_naming.outputs.drive_folder }}"
+          $isoFileName = "${{ steps.gdrive_naming.outputs.iso_filename }}"
           $isoPath     = "C:\Output\$isoFileName"
           $shaPath     = "$isoPath.sha256"
           $repPath     = "$isoPath.report.txt"
+          $remoteDest  = "${remote}${rootFolder}/${driveFolder}"
 
           if (-not (Test-Path -LiteralPath $isoPath)) {
               throw "Expected output ISO not found at $isoPath"
           }
 
-          # Upload ISO, SHA256, and report into today's dated folder on R2
-          rclone copy "$isoPath" "r2:$bucket/$r2Folder" --s3-chunk-size 64M --transfers 4 --stats 15s
-          if ($LASTEXITCODE -ne 0) { throw "rclone failed uploading ISO to R2." }
+          # Upload ISO, SHA256, and report into today's dated folder on Google Drive
+          rclone copy "$isoPath" "$remoteDest" --drive-chunk-size 64M --transfers 4 --stats 15s
+          if ($LASTEXITCODE -ne 0) { throw "rclone failed uploading ISO to Google Drive." }
 
-          rclone copy "$shaPath" "r2:$bucket/$r2Folder"
-          rclone copy "$repPath" "r2:$bucket/$r2Folder"
+          rclone copy "$shaPath" "$remoteDest"
+          rclone copy "$repPath" "$remoteDest"
 
-          # Delete previous .iso files on R2 while keeping all historical folders, .report.txt, and .sha256 files
-          $shouldPurgeOld = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-              ("${{ inputs.delete_old_isos }}" -eq "true")
-          } else {
-              $true
-          }
-
-          if ($shouldPurgeOld) {
-              $newestRemoteIso = "$r2Folder/$isoFileName"
-              $allRemoteIsos   = @(rclone lsf "r2:$bucket" --recursive --files-only --include "*.iso" 2>$null)
+          # Optionally purge older .iso files if explicitly enabled via workflow_dispatch
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.delete_old_isos }}" -eq "true") {
+              $newestRemoteIso = "$driveFolder/$isoFileName"
+              $allRemoteIsos   = @(rclone lsf "${remote}${rootFolder}" --recursive --files-only --include "*.iso" 2>$null)
               foreach ($remoteIso in $allRemoteIsos) {
                   if ($remoteIso -ne $newestRemoteIso) {
-                      Write-Host "Purging older R2 ISO to stay under 10 GB free tier: $remoteIso"
-                      rclone deletefile "r2:$bucket/$remoteIso"
+                      Write-Host "Purging older Google Drive ISO: $remoteIso"
+                      rclone deletefile "${remote}${rootFolder}/$remoteIso"
                   }
               }
           }
@@ -389,7 +401,7 @@ jobs:
         if: steps.check_build.outputs.should_build == 'true'
         shell: pwsh
         run: |
-          $isoFileName = "${{ steps.r2_naming.outputs.iso_filename }}"
+          $isoFileName = "${{ steps.gdrive_naming.outputs.iso_filename }}"
           $shaHash     = ""
           $shaFile     = "C:\Output\$isoFileName.sha256"
           if (Test-Path -LiteralPath $shaFile) {
@@ -398,9 +410,9 @@ jobs:
 
           $meta = [PSCustomObject]@{
               script_version = "${{ steps.check_build.outputs.script_version }}"
-              build_number   = [int]"${{ steps.r2_naming.outputs.build_num }}"
+              build_number   = [int]"${{ steps.gdrive_naming.outputs.build_num }}"
               windows_build  = "${{ steps.check_build.outputs.full_build }}"
-              r2_folder      = "${{ steps.r2_naming.outputs.r2_folder }}"
+              drive_folder   = "${{ steps.setup_rclone.outputs.root_folder }}/${{ steps.gdrive_naming.outputs.drive_folder }}"
               iso_filename   = $isoFileName
               sha256         = $shaHash
               uup_title      = "${{ steps.check_build.outputs.uup_title }}"
