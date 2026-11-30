@@ -1,0 +1,415 @@
+name: Experimental Auto Build (26300.xxxxx) & Cloudflare R2 Sync
+
+on:
+  schedule:
+    # Run automatically every 6 hours (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: "0 */6 * * *"
+  push:
+    branches:
+      - main
+      - master
+      - "2.0.*"
+    paths:
+      - "VERSION"
+      - "NautilusNZZT_Experimental.ps1"
+  workflow_dispatch:
+    inputs:
+      manual_uup_id:
+        description: "Optional UUP dump Update ID (leave blank to auto-detect latest 26H2 26300.xxxxx build)"
+        required: false
+        default: ""
+        type: string
+      uup_lang:
+        description: "Language code (e.g. en-us)"
+        required: true
+        default: "en-us"
+        type: string
+      uup_edition:
+        description: "Base edition (professional or core)"
+        required: true
+        default: "professional"
+        type: choice
+        options:
+          - professional
+          - core
+      wim_index:
+        description: "Edition index inside install.wim"
+        required: true
+        default: "1"
+        type: string
+      compression:
+        description: "1 = WIM (Max), 2 = ESD (Recovery)"
+        required: true
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+      browser:
+        description: "0 = None, 1 = Brave, 2 = Firefox, 3 = Chrome"
+        required: true
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "0"
+      enable_bypass:
+        description: "Enable Windows 11 hardware bypass"
+        type: boolean
+        default: true
+      enable_netfx3:
+        description: "Integrate .NET Framework 3.5"
+        type: boolean
+        default: false
+      delete_old_isos:
+        description: "Auto-delete older .iso files on R2 to stay under 10 GB free tier (keeps all folders, reports, and sha256)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-upload-r2:
+    runs-on: windows-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure rclone for Cloudflare R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        shell: pwsh
+        run: |
+          $rcloneDir = "C:\Tools\rclone"
+          New-Item -ItemType Directory -Force -Path $rcloneDir | Out-Null
+          $zipPath = Join-Path $rcloneDir "rclone.zip"
+
+          & curl.exe -sS -L --fail --retry 3 -o "$zipPath" "https://downloads.rclone.org/rclone-current-windows-amd64.zip"
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $rcloneDir -Force
+          $exe = Get-ChildItem -LiteralPath $rcloneDir -Recurse -Filter "rclone.exe" -File | Select-Object -First 1
+          Copy-Item -LiteralPath $exe.FullName -Destination "C:\Windows\System32\rclone.exe" -Force
+
+          $cfgDir = Join-Path $env:APPDATA "rclone"
+          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+          $cfgLines = @(
+            '[r2]',
+            'type = s3',
+            'provider = Cloudflare',
+            "access_key_id = $($env:R2_ACCESS_KEY_ID)",
+            "secret_access_key = $($env:R2_SECRET_ACCESS_KEY)",
+            "endpoint = https://$($env:R2_ACCOUNT_ID).r2.cloudflarestorage.com",
+            'acl = private',
+            'no_check_bucket = true'
+          )
+          [System.IO.File]::WriteAllLines((Join-Path $cfgDir "rclone.conf"), $cfgLines, (New-Object System.Text.UTF8Encoding $false))
+          rclone version
+
+      - name: Check UUP dump (Windows 11 26H2 Build 26300.xxxxx) & Script VERSION
+        id: check_build
+        shell: pwsh
+        run: |
+          $scriptVer = "2.0.1"
+          if (Test-Path -LiteralPath "VERSION") {
+              $rawVer = (Get-Content -LiteralPath "VERSION" -Raw).Trim()
+              if (-not [string]::IsNullOrWhiteSpace($rawVer)) { $scriptVer = $rawVer }
+          }
+
+          $manualId    = "${{ inputs.manual_uup_id }}".Trim()
+          $targetId    = ""
+          $targetTitle = ""
+          $fullBuild   = ""
+          $shortBuild  = "26300"
+
+          if (-not [string]::IsNullOrWhiteSpace($manualId)) {
+              $targetId    = $manualId
+              $targetTitle = "Manual UUP Build ($manualId)"
+              $fullBuild   = $manualId.Substring(0, [Math]::Min(8, $manualId.Length))
+              $shortBuild  = "26300"
+          } else {
+              # Always lock Experimental lookup to Windows 11 26H2 build 26300.xxxxx (amd64)
+              $apiUrl = "https://api.uupdump.net/listid.php?search=26300&sortByDate=1"
+              $resp   = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Mozilla/5.0" } -TimeoutSec 30
+
+              $rawBuilds = $resp.response.builds
+              $buildList = @()
+              if ($rawBuilds -is [System.Collections.IEnumerable] -and $rawBuilds -isnot [string]) {
+                  $buildList = @($rawBuilds)
+              } elseif ($null -ne $rawBuilds) {
+                  $buildList = @($rawBuilds.PSObject.Properties | ForEach-Object { $_.Value })
+              }
+
+              $filtered = @(
+                  $buildList | Where-Object {
+                      $bNum   = [string]$_.build
+                      $bTitle = [string]$_.title
+                      $_.arch -eq "amd64" -and
+                      $bTitle -notmatch "Server|Feature on Demand|Language Pack|Dynamic Update|Cumulative Update" -and
+                      (($bNum -match '^26300\.') -or ($bTitle -match '\(26300\.\d+\)'))
+                  } | Sort-Object -Property created -Descending
+              )
+
+              if ($filtered.Count -eq 0) {
+                  Write-Warning "No matching amd64 Windows 11 26H2 (26300.xxxxx) build returned by UUP dump API."
+                  "should_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                  exit 0
+              }
+
+              $latest      = $filtered[0]
+              $targetId    = [string]$latest.uuid
+              $targetTitle = [string]$latest.title
+              $fullBuild   = ([string]$latest.build) -replace '[^0-9\.]', ''
+              $shortBuild  = ($fullBuild -split '\.')[0]
+              if ([string]::IsNullOrWhiteSpace($shortBuild)) { $shortBuild = "26300" }
+          }
+
+          # Skip scheduled or push runs only when BOTH the UUP UUID and Script VERSION match the previous run
+          if ("${{ github.event_name }}" -ne "workflow_dispatch" -and (Test-Path -LiteralPath "latest-experimental.json")) {
+              try {
+                  $prev = Get-Content -LiteralPath "latest-experimental.json" -Raw | ConvertFrom-Json
+                  if ($prev.uup_id -eq $targetId -and $prev.script_version -eq $scriptVer) {
+                      Write-Host "No new 26300.xxxxx build ($targetId) and Script VERSION ($scriptVer) unchanged. Skipping."
+                      "should_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+                      exit 0
+                  }
+              } catch {}
+          }
+
+          "should_build=true"          | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "script_version=$scriptVer"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "uup_id=$targetId"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "uup_title=$targetTitle"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "full_build=$fullBuild"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_build=$shortBuild"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Reclaim runner disk space (~35 GB)
+        if: steps.check_build.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $pathsToPurge = @(
+            "C:\Android",
+            "C:\hostedtoolcache\windows\Ruby",
+            "C:\hostedtoolcache\windows\Java_Temurin-Hotspot_jdk",
+            "C:\hostedtoolcache\windows\CodeQL",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\Program Files (x86)\Android"
+          )
+          foreach ($p in $pathsToPurge) {
+            if (Test-Path -LiteralPath $p) {
+              Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive C | Select-Object Name, @{N="FreeGB";E={[Math]::Round($_.Free/1GB, 2)}}
+
+      - name: Download UUP files via aria2c & compile base ISO
+        if: steps.check_build.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $uupDir = "C:\UUPWork"
+          New-Item -ItemType Directory -Force -Path $uupDir | Out-Null
+          Set-Location $uupDir
+
+          $id      = "${{ steps.check_build.outputs.uup_id }}"
+          $lang    = if ("${{ inputs.uup_lang }}")    { "${{ inputs.uup_lang }}".Trim() }    else { "en-us" }
+          $edition = if ("${{ inputs.uup_edition }}") { "${{ inputs.uup_edition }}".Trim() } else { "professional" }
+          $zipPath = Join-Path $uupDir "uup_package.zip"
+
+          # POST to uupdump.net/get.php with pack=lang & autodl=2 to download the Windows ZIP converter package
+          $dlUrl = "https://uupdump.net/get.php?id=$id&pack=$lang&edition=$edition"
+          & curl.exe -sS -L --fail --retry 4 --retry-delay 5 -A "Mozilla/5.0" `
+            -X POST -H "Content-Type: application/x-www-form-urlencoded" `
+            -d "autodl=2&updates=1&cleanup=1" -o "$zipPath" "$dlUrl"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipPath) -or ((Get-Item -LiteralPath $zipPath).Length -lt 2048)) {
+              throw "Failed to fetch UUP dump ZIP package for ID '$id'."
+          }
+
+          # Validate ZIP magic bytes ("PK") before expanding
+          $sig = [System.IO.File]::ReadAllBytes($zipPath)[0..1]
+          if ($sig[0] -ne 0x50 -or $sig[1] -ne 0x4B) {
+              throw "Downloaded UUP dump response for ID '$id' is not a valid ZIP archive (possibly rate-limited)."
+          }
+
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $uupDir -Force
+          Remove-Item -LiteralPath $zipPath -Force
+
+          $cfgFile = Join-Path $uupDir "ConvertConfig.ini"
+          if (Test-Path -LiteralPath $cfgFile) {
+              $cfg = Get-Content -LiteralPath $cfgFile -Raw
+              $cfg = $cfg -replace '(?m)^AutoExit\s*=\s*0', 'AutoExit=1'
+              Set-Content -LiteralPath $cfgFile -Value $cfg -Encoding ASCII
+          }
+
+          $cmdFile = Join-Path $uupDir "uup_download_windows.cmd"
+          if (Test-Path -LiteralPath $cmdFile) {
+              $cmdText = Get-Content -LiteralPath $cmdFile -Raw
+              $cmdText = [regex]::Replace($cmdText, '(?im)^([ \t]*)pause\b', '$1rem pause')
+              Set-Content -LiteralPath $cmdFile -Value $cmdText -Encoding ASCII
+          }
+
+          cmd.exe /c "echo.| uup_download_windows.cmd"
+
+          $builtIso = Get-ChildItem -LiteralPath $uupDir -Filter "*.iso" -File | Select-Object -First 1
+          if (-not $builtIso) {
+              throw "Base Windows ISO was not generated by UUP dump."
+          }
+
+          Move-Item -LiteralPath $builtIso.FullName -Destination "C:\BaseWindows.iso" -Force
+          Set-Location C:\
+          Remove-Item -LiteralPath $uupDir -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Compute R2 date folder & incremental _buildN ISO filename
+        id: r2_naming
+        if: steps.check_build.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $bucket     = "${{ secrets.R2_BUCKET_NAME }}"
+          $shortBuild = "${{ steps.check_build.outputs.short_build }}"
+
+          # Format current date in Vietnam timezone (UTC+7), e.g. 1-12-2026
+          $vnTime   = (Get-Date).ToUniversalTime().AddHours(7)
+          $dateBase = "{0}-{1}-{2}" -f $vnTime.Day, $vnTime.Month, $vnTime.Year
+
+          # Inspect existing top-level folders on R2 to compute today's folder index
+          $existingDirs = @(rclone lsf "r2:$bucket" --dirs-only 2>$null | ForEach-Object { $_.TrimEnd('/') })
+          $targetFolder = $dateBase
+          if ($existingDirs -contains $dateBase) {
+              $maxIdx      = 0
+              $escapedBase = [regex]::Escape($dateBase)
+              foreach ($d in $existingDirs) {
+                  if ($d -match "^$escapedBase - (\d+)$") {
+                      $num = [int]$Matches[1]
+                      if ($num -gt $maxIdx) { $maxIdx = $num }
+                  }
+              }
+              $targetFolder = "$dateBase - $($maxIdx + 1)"
+          }
+
+          # Scan all historical files (.iso, .report.txt, .sha256) so purging old ISOs never resets _buildN
+          $allR2Files  = @(rclone lsf "r2:$bucket" --recursive --files-only 2>$null)
+          $maxBuildNum = 0
+          foreach ($f in $allR2Files) {
+              $leaf = Split-Path $f -Leaf
+              if ($leaf -match '^nautilus_experimental_build(\d+)_.*\.iso(?:\.report\.txt|\.sha256)?$') {
+                  $bNum = [int]$Matches[1]
+                  if ($bNum -gt $maxBuildNum) { $maxBuildNum = $bNum }
+              }
+          }
+          $nextBuildNum = $maxBuildNum + 1
+          $isoFileName  = "nautilus_experimental_build${nextBuildNum}_${shortBuild}.iso"
+
+          Write-Host "R2 Target Folder : $targetFolder"
+          Write-Host "R2 ISO File Name : $isoFileName"
+
+          "r2_folder=$targetFolder"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "iso_filename=$isoFileName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_num=$nextBuildNum"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run PastelPink Nautilus Experimental Builder (CLI AutoRun)
+        if: steps.check_build.outputs.should_build == 'true'
+        shell: powershell
+        run: |
+          $scriptVer   = "${{ steps.check_build.outputs.script_version }}"
+          $isoFileName = "${{ steps.r2_naming.outputs.iso_filename }}"
+          $wimIndex    = if ("${{ inputs.wim_index }}")   { "${{ inputs.wim_index }}" }   else { "1" }
+          $compression = if ("${{ inputs.compression }}") { "${{ inputs.compression }}" } else { "1" }
+          $browser     = if ("${{ inputs.browser }}")     { "${{ inputs.browser }}" }     else { "1" }
+          $useBypass   = if ("${{ github.event_name }}" -eq "workflow_dispatch") { ("${{ inputs.enable_bypass }}" -eq "true") } else { $true }
+
+          $argsList = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "${{ github.workspace }}\NautilusNZZT_Experimental.ps1",
+            "-AutoRun",
+            "-ScriptVersion", $scriptVer,
+            "-IsoSourceChoice", "3",
+            "-Workspace", "C:\NautilusBuilder",
+            "-IsoPath", "C:\BaseWindows.iso",
+            "-FinalISO", "C:\Output\$isoFileName",
+            "-WimIndex", $wimIndex,
+            "-CompressionChoice", $compression,
+            "-BrowserChoice", $browser
+          )
+          if ($useBypass)                               { $argsList += "-HardwareBypass" }
+          if ("${{ inputs.enable_netfx3 }}" -eq "true") { $argsList += "-NetFx3" }
+
+          $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argsList -Wait -NoNewWindow -PassThru
+          if ($proc.ExitCode -ne 0) {
+              throw "Nautilus Experimental builder exited with code $($proc.ExitCode)."
+          }
+
+          Remove-Item -LiteralPath "C:\BaseWindows.iso" -Force -ErrorAction SilentlyContinue
+
+      - name: Upload ISO + Report + SHA256 to Cloudflare R2 & Purge Old ISOs
+        if: steps.check_build.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $bucket      = "${{ secrets.R2_BUCKET_NAME }}"
+          $r2Folder    = "${{ steps.r2_naming.outputs.r2_folder }}"
+          $isoFileName = "${{ steps.r2_naming.outputs.iso_filename }}"
+          $isoPath     = "C:\Output\$isoFileName"
+          $shaPath     = "$isoPath.sha256"
+          $repPath     = "$isoPath.report.txt"
+
+          if (-not (Test-Path -LiteralPath $isoPath)) {
+              throw "Expected output ISO not found at $isoPath"
+          }
+
+          # Upload ISO, SHA256, and report into today's dated folder on R2
+          rclone copy "$isoPath" "r2:$bucket/$r2Folder" --s3-chunk-size 64M --transfers 4 --stats 15s
+          if ($LASTEXITCODE -ne 0) { throw "rclone failed uploading ISO to R2." }
+
+          rclone copy "$shaPath" "r2:$bucket/$r2Folder"
+          rclone copy "$repPath" "r2:$bucket/$r2Folder"
+
+          # Delete previous .iso files on R2 while keeping all historical folders, .report.txt, and .sha256 files
+          $shouldPurgeOld = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+              ("${{ inputs.delete_old_isos }}" -eq "true")
+          } else {
+              $true
+          }
+
+          if ($shouldPurgeOld) {
+              $newestRemoteIso = "$r2Folder/$isoFileName"
+              $allRemoteIsos   = @(rclone lsf "r2:$bucket" --recursive --files-only --include "*.iso" 2>$null)
+              foreach ($remoteIso in $allRemoteIsos) {
+                  if ($remoteIso -ne $newestRemoteIso) {
+                      Write-Host "Purging older R2 ISO to stay under 10 GB free tier: $remoteIso"
+                      rclone deletefile "r2:$bucket/$remoteIso"
+                  }
+              }
+          }
+
+      - name: Commit Experimental Build Metadata (keeps 6-hour schedule active)
+        if: steps.check_build.outputs.should_build == 'true'
+        shell: pwsh
+        run: |
+          $isoFileName = "${{ steps.r2_naming.outputs.iso_filename }}"
+          $shaHash     = ""
+          $shaFile     = "C:\Output\$isoFileName.sha256"
+          if (Test-Path -LiteralPath $shaFile) {
+              $shaHash = ((Get-Content -LiteralPath $shaFile -Raw).Trim() -split '\s+')[0]
+          }
+
+          $meta = [PSCustomObject]@{
+              script_version = "${{ steps.check_build.outputs.script_version }}"
+              build_number   = [int]"${{ steps.r2_naming.outputs.build_num }}"
+              windows_build  = "${{ steps.check_build.outputs.full_build }}"
+              r2_folder      = "${{ steps.r2_naming.outputs.r2_folder }}"
+              iso_filename   = $isoFileName
+              sha256         = $shaHash
+              uup_title      = "${{ steps.check_build.outputs.uup_title }}"
+              uup_id         = "${{ steps.check_build.outputs.uup_id }}"
+              built_utc      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          }
+          $meta | ConvertTo-Json | Out-File -FilePath "latest-experimental.json" -Encoding utf8 -Force
+
+          git config user.name "PastelPinkBot"
+          git config user.email "bot@pastelpinklab.local"
+          git add latest-experimental.json
+          git diff --cached --quiet || (git commit -m "chore: build $isoFileName (${{ steps.check_build.outputs.script_version }})" && git push)
