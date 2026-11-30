@@ -1,8 +1,49 @@
 #Requires -RunAsAdministrator
+param(
+    [switch]$AutoRun,
+    [string]$ScriptVersion      = "",
+    [ValidateSet("", "1", "2", "3")]
+    [string]$IsoSourceChoice    = "",
+    [string]$Workspace          = "C:\NautilusBuilder",
+    [string]$IsoPath            = "",
+    [string]$FinalISO           = "",
+    [string]$WimIndex           = "1",
+    [ValidateSet("1", "2")]
+    [string]$CompressionChoice  = "1",
+    [switch]$InjectDrivers,
+    [string]$DriverFolder       = "",
+    [switch]$AllowUnsignedDrivers,
+    [switch]$NetFx3,
+    [switch]$HardwareBypass,
+    [switch]$SkipCompactWindowsRE,
+    [switch]$AutoUpdate,
+    [switch]$IncludePreview,
+    [switch]$AllowWindows10ESU,
+    [switch]$NoCustomWallpaper,
+    [switch]$NoVcRedist,
+    [ValidateSet("0", "1", "2", "3")]
+    [string]$BrowserChoice      = "1",
+    [switch]$KeepWorkspace
+)
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+# ==============================================================================
+# Channel Profile
+# ==============================================================================
+$script:ChannelName      = "Experimental"
+$script:DefaultVersion   = "2.1.0-Experimental"
+$script:DefaultIsoSource = "1"
+$script:DefaultFinalIso  = "C:\Nautilus_Experimental.iso"
+$script:UupSearchQuery   = "26300"
+$script:UupBuildRegex    = "^26300\."
+$script:UupAllowInsider  = $true
+$script:UupOptionLabel   = "Auto-fetch Windows 11 26H2 Build 26300.xxxxx via UUP dump (via aria2c)"
+$script:UupSummaryLabel  = "UUPdump (Windows 11 26H2 Build 26300.xxxxx)"
+
+$script:IsAutoRun = [bool]$AutoRun
 
 # ==============================================================================
-# PastelPink Nautilus Bombs
+# PastelPink Nautilus Bombsd1
 # ==============================================================================
 $script:ESC         = [char]27
 $script:Pink        = "$script:ESC[38;2;255;183;197m" # #FFB7C5
@@ -15,8 +56,9 @@ $script:White       = "$script:ESC[38;2;235;238;245m" # #EBEEF5
 $script:Reset       = "$script:ESC[0m"
 $script:TotalPhases = 15
 
-# Runtime Unicode glyphs (strictly 7-bit ASCII source for PS 5.1 BOM safety)
+# Runtime Unicode glyphs (strictly 7-bit ASCII source for PowerShell 5.1 BOM safety)
 $script:cDot        = [char]0x00B7
+$script:cSub        = [char]0x25B8
 $script:cArrow      = [char]0x203A
 $script:cOk         = [char]0x2713
 $script:cErr        = [char]0x2717
@@ -29,11 +71,12 @@ $script:cV          = [char]0x2502
 $script:cLM         = [char]0x251C
 $script:cRM         = [char]0x2524
 
-function Write-Banner {
-    $line = ([string]$script:cH) * 47
+function Write-Banner([string]$Label = "Stable") {
+    $inner = "  PastelPink Nautilus ($Label)  $script:cDot  Windows 10/11 & LTSC ISO  "
+    $line  = ([string]$script:cH) * $inner.Length
     Write-Host ""
     Write-Host "$script:Pink  $script:cTL$line$script:cTR$script:Reset"
-    Write-Host "$script:Pink  $script:cV  PastelPink Nautilus  $script:cDot  Win10/11 & LTSC ISO  $script:cV$script:Reset"
+    Write-Host "$script:Pink  $script:cV$inner$script:cV$script:Reset"
     Write-Host "$script:Pink  $script:cBL$line$script:cBR$script:Reset"
     Write-Host ""
 }
@@ -44,23 +87,67 @@ function Write-Phase([int]$Step, [string]$Title) {
     Write-Host "$script:Pink[$tag]$script:Reset $script:Lav$Title$script:Reset"
 }
 
-function Write-StepInfo([string]$Msg) { Write-Host "  $script:Muted$script:cDot$script:Reset $script:Muted$Msg$script:Reset" }
-function Write-StepSub([string]$Msg)  { Write-Host "  $script:Lav$script:cDot$script:Reset $script:White$Msg$script:Reset" }
-function Write-StepOk([string]$Msg)   { Write-Host "  $script:Mint$script:cOk$script:Reset $Msg" }
+# Unified crisp white body text across Info, Sub, and Ok lines; glyph color indicates hierarchy
+function Write-StepInfo([string]$Msg) { Write-Host "  $script:Muted$script:cDot$script:Reset $script:White$Msg$script:Reset" }
+function Write-StepSub([string]$Msg)  { Write-Host "  $script:Lav$script:cSub$script:Reset $script:White$Msg$script:Reset" }
+function Write-StepOk([string]$Msg)   { Write-Host "  $script:Mint$script:cOk$script:Reset $script:White$Msg$script:Reset" }
 function Write-StepWarn([string]$Msg) { Write-Host "  $script:Peach!$script:Reset $script:Peach$Msg$script:Reset" }
 function Write-StepErr([string]$Msg)  { Write-Host "  $script:Rose$script:cErr$script:Reset $script:Rose$Msg$script:Reset" }
 
 function Read-Input([string]$Label, [string]$Default = "") {
+    if ($script:IsAutoRun) { return $Default }
     $suffix = if ($Default) { " $script:Muted(Default: $Default)$script:Reset" } else { "" }
-    Write-Host "$script:Pink$script:cArrow$script:Reset $Label${suffix}: " -NoNewline
+    Write-Host "$script:Pink$script:cArrow$script:Reset $script:White$Label$script:Reset${suffix}: " -NoNewline
     $val = Read-Host
     if ([string]::IsNullOrWhiteSpace($val)) { return $Default }
     return $val.Trim().Trim('"')
 }
 
+function Test-IsSubPath([string]$CandidatePath, [string]$BasePath) {
+    $fullBase = [System.IO.Path]::GetFullPath($BasePath).TrimEnd('\')
+    $fullCand = [System.IO.Path]::GetFullPath($CandidatePath).TrimEnd('\')
+    return ($fullCand.Equals($fullBase, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $fullCand.StartsWith("$fullBase\", [System.StringComparison]::OrdinalIgnoreCase))
+}
+
 # ==============================================================================
-# Registry & Privilege Helpers
+# Console, Registry, Privilege & Tool Helpers
 # ==============================================================================
+function Set-ConsoleQuickEdit([bool]$Enable) {
+    # Prevent accidental freeze when clicking inside a legacy PowerShell window
+    $Definition = @"
+    using System;
+    using System.Runtime.InteropServices;
+    public class ConsoleModeHelper {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr GetStdHandle(int nStdHandle);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    }
+"@
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'ConsoleModeHelper').Type) {
+            Add-Type -TypeDefinition $Definition
+        }
+        $handle = [ConsoleModeHelper]::GetStdHandle(-10)
+        [uint32]$mode = 0
+        if ([ConsoleModeHelper]::GetConsoleMode($handle, [ref]$mode)) {
+            $quickEditFlag = [uint32]0x0040
+            $extendedFlag  = [uint32]0x0080
+            $newMode = if ($Enable) {
+                ($mode -bor $quickEditFlag -bor $extendedFlag)
+            } else {
+                (($mode -band (-bnot $quickEditFlag)) -bor $extendedFlag)
+            }
+            [void][ConsoleModeHelper]::SetConsoleMode($handle, $newMode)
+        }
+    } catch {
+        # Ignore when running in a non-interactive or redirected host
+    }
+}
+
 function Ensure-HiveUnloaded([string]$HiveName) {
     $maxRetry = 5
     for ($i = 0; $i -lt $maxRetry; $i++) {
@@ -136,6 +223,336 @@ function Enable-ProcessPrivileges {
     [TokenManipulator]::AddPrivilege("SeBackupPrivilege")
 }
 
+function Get-FileVersionObj([string]$FilePath) {
+    if (-not (Test-Path -LiteralPath $FilePath)) { return (New-Object System.Version(0, 0, 0, 0)) }
+    $vi = (Get-Item -LiteralPath $FilePath).VersionInfo
+    return (New-Object System.Version($vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart, $vi.FilePrivatePart))
+}
+
+function Get-BestDismPath {
+    $adkCandidates = @(
+        "$env:ProgramFiles\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\DISM\dism.exe",
+        "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\DISM\dism.exe"
+    )
+    $sysDism = "$env:SystemRoot\System32\dism.exe"
+    $best    = $sysDism
+    $bestVer = Get-FileVersionObj $sysDism
+
+    foreach ($cand in $adkCandidates) {
+        if (Test-Path -LiteralPath $cand) {
+            $ver = Get-FileVersionObj $cand
+            if ($ver -gt $bestVer) {
+                $best    = $cand
+                $bestVer = $ver
+            }
+        }
+    }
+    return $best
+}
+
+function Get-HostBuildNumber {
+    try {
+        $prop = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction Stop
+        if ($prop.CurrentBuild) { return [int]$prop.CurrentBuild }
+    } catch {}
+    return [Environment]::OSVersion.Version.Build
+}
+
+# ==============================================================================
+# Automated ISO Helpers (UUPdump & Microsoft Official)
+# ==============================================================================
+function Test-IsZipArchive([string]$FilePath) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
+    if ((Get-Item -LiteralPath $FilePath).Length -lt 4) { return $false }
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $sig = New-Object byte[] 2
+        [void]$fs.Read($sig, 0, 2)
+        return ($sig[0] -eq 0x50 -and $sig[1] -eq 0x4B) # "PK"
+    } finally {
+        $fs.Close()
+        $fs.Dispose()
+    }
+}
+
+function Invoke-DownloadFileRobust {
+    param(
+        [string]$Url,
+        [string]$DestinationPath,
+        [int]$MinBytes = 1048576,
+        [int]$TimeoutSec = 600,
+        [string]$PostBody = ""
+    )
+    $tmpPath = "$DestinationPath.tmp"
+    if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+
+    $ok = $false
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        $curlArgs = @("-sS", "-L", "--fail", "--retry", "3", "--retry-delay", "5", "--connect-timeout", "30", "-A", "Mozilla/5.0")
+        if (-not [string]::IsNullOrWhiteSpace($PostBody)) {
+            $curlArgs += @("-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "-d", $PostBody)
+        }
+        $curlArgs += @("-o", $tmpPath, $Url)
+        & curl.exe @curlArgs 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpPath) -and ((Get-Item -LiteralPath $tmpPath).Length -ge $MinBytes)) {
+            $ok = $true
+        }
+    }
+    if (-not $ok) {
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($PostBody)) {
+                Invoke-WebRequest -Uri $Url -Method Post -Body $PostBody -ContentType "application/x-www-form-urlencoded" `
+                    -UserAgent "Mozilla/5.0" -OutFile $tmpPath -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop | Out-Null
+            } elseif (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
+                Start-BitsTransfer -Source $Url -Destination $tmpPath -DisplayName "Nautilus ISO Download" -ErrorAction Stop | Out-Null
+            } else {
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add("User-Agent", "Mozilla/5.0")
+                $wc.DownloadFile($Url, $tmpPath)
+            }
+            if ((Test-Path -LiteralPath $tmpPath) -and ((Get-Item -LiteralPath $tmpPath).Length -ge $MinBytes)) {
+                $ok = $true
+            }
+        } catch {
+            Write-StepWarn "Download fallback error: $($_.Exception.Message)"
+        }
+    }
+
+    if ($ok) {
+        Move-Item -LiteralPath $tmpPath -Destination $DestinationPath -Force
+        return $true
+    }
+    if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+    return $false
+}
+
+function Invoke-FetchUupDumpIso {
+    param(
+        [string]$CacheRoot,
+        [string]$SearchQuery  = "Windows 11 26H2",
+        [string]$BuildRegex   = "",
+        [bool]$AllowInsider   = $false,
+        [string]$Language     = "en-us",
+        [string]$Edition      = "professional"   )
+    Write-StepSub "Querying UUPdump API ($script:UupSummaryLabel)..."
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+
+    $resp = $null
+    try {
+        $encodedQuery = [Uri]::EscapeDataString($SearchQuery)
+        $apiUrl       = "https://api.uupdump.net/listid.php?search=$encodedQuery&sortByDate=1"
+        $resp         = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Mozilla/5.0" } -TimeoutSec 30 -ErrorAction Stop
+    } catch {
+        Write-StepErr "UUPdump API unreachable: $($_.Exception.Message)"
+        return $null
+    }
+
+    $rawBuilds = $resp.response.builds
+    $buildList = @()
+    if ($rawBuilds -is [System.Collections.IEnumerable] -and $rawBuilds -isnot [string]) {
+        $buildList = @($rawBuilds)
+    } elseif ($null -ne $rawBuilds) {
+        $buildList = @($rawBuilds.PSObject.Properties | ForEach-Object { $_.Value })
+    }
+
+    # Filter strictly by architecture, target build regex (26300.xxxxx for Experimental)
+    $candidates = @(
+        $buildList | Where-Object {
+            $bNum   = [string]$_.build
+            $bTitle = [string]$_.title
+            $archOk = ($_.arch -eq "amd64")
+            $baseOk = ($bTitle -notmatch "Server|Feature on Demand|Language Pack|Dynamic Update|Cumulative Update")
+            $branchOk = if (-not [string]::IsNullOrWhiteSpace($BuildRegex)) {
+                ($bNum -match $BuildRegex) -or ($bTitle -match "\($($BuildRegex.TrimStart('^'))\d+\)")
+            } elseif (-not $AllowInsider) {
+                ($bTitle -match "Windows 11.*26H2") -and
+                ($bTitle -notmatch "Insider Preview|Canary|Dev Channel|Beta Channel|Release Preview")
+            } else {
+                $true
+            }
+            $archOk -and $baseOk -and $branchOk
+        } | Sort-Object -Property created -Descending
+    )
+
+    if ($candidates.Count -eq 0) {
+        Write-StepErr "No matching Windows 11 26H2 build found on UUPdump for query '$SearchQuery'."
+        return $null
+    }
+
+    $selected    = $candidates[0]
+    $uupId       = [string]$selected.uuid
+    $uupTitle    = [string]$selected.title
+    $uupBuildTag = ([string]$selected.build) -replace '[^0-9\.]', ''
+    if ([string]::IsNullOrWhiteSpace($uupBuildTag)) { $uupBuildTag = $uupId.Substring(0, 8) }
+
+    if (-not (Test-Path -LiteralPath $CacheRoot)) {
+        New-Item -ItemType Directory -Force -Path $CacheRoot | Out-Null
+    }
+    $cachedIso = Join-Path $CacheRoot "UUP_Windows11_26H2_${uupBuildTag}_${Edition}_${Language}.iso"
+    if ((Test-Path -LiteralPath $cachedIso) -and ((Get-Item -LiteralPath $cachedIso).Length -gt 3GB)) {
+        $sizeGb = [Math]::Round((Get-Item -LiteralPath $cachedIso).Length / 1GB, 2)
+        Write-StepOk "[Cache] Reusing compiled UUP ISO: $cachedIso ($sizeGb GB)"
+        return $cachedIso
+    }
+
+    Write-StepOk "Matched UUP build: $uupTitle (Build $uupBuildTag)"
+    $workDir = Join-Path $CacheRoot "UUPWork_$($uupId.Substring(0, 8))"
+    if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+    try {
+        $zipPath = Join-Path $workDir "uup_converter.zip"
+        $dlUrl   = "https://uupdump.net/get.php?id=$uupId&pack=$Language&edition=$Edition"
+        Write-StepSub "Downloading UUP dump converter & aria2c package..."
+        $gotZip  = Invoke-DownloadFileRobust -Url $dlUrl -DestinationPath $zipPath -MinBytes 2048 -TimeoutSec 120 -PostBody "autodl=2&updates=1&cleanup=1"
+        if (-not $gotZip -or -not (Test-IsZipArchive $zipPath)) {
+            Write-StepErr "Failed to download a valid UUP dump ZIP converter package (rate-limited or invalid response)."
+            return $null
+        }
+
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $workDir -Force
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+
+        $cfgFile = Join-Path $workDir "ConvertConfig.ini"
+        if (Test-Path -LiteralPath $cfgFile) {
+            $cfg = Get-Content -LiteralPath $cfgFile -Raw
+            $cfg = $cfg -replace '(?m)^AutoExit\s*=\s*0', 'AutoExit=1'
+            Set-Content -LiteralPath $cfgFile -Value $cfg -Encoding ASCII
+        }
+
+        $cmdFile = Join-Path $workDir "uup_download_windows.cmd"
+        if (Test-Path -LiteralPath $cmdFile) {
+            $cmdText = Get-Content -LiteralPath $cmdFile -Raw
+            $cmdText = [regex]::Replace($cmdText, '(?im)^([ \t]*)pause\b', '$1rem pause')
+            Set-Content -LiteralPath $cmdFile -Value $cmdText -Encoding ASCII
+        }
+
+        Write-StepSub "Running aria2c & UUP ISO compiler (this takes ~10-15 minutes)..."
+        Push-Location $workDir
+        try {
+            cmd.exe /c "echo.| uup_download_windows.cmd"
+        } finally {
+            Pop-Location
+        }
+
+        $builtIso = Get-ChildItem -LiteralPath $workDir -Filter "*.iso" -File | Select-Object -First 1
+        if (-not $builtIso -or $builtIso.Length -lt 3GB) {
+            Write-StepErr "UUP dump failed to compile a valid base ISO."
+            return $null
+        }
+
+        Move-Item -LiteralPath $builtIso.FullName -Destination $cachedIso -Force
+        $sizeGb = [Math]::Round((Get-Item -LiteralPath $cachedIso).Length / 1GB, 2)
+        Write-StepOk "Compiled base ISO ready: $cachedIso ($sizeGb GB)"
+        return $cachedIso
+    } finally {
+        if (Test-Path -LiteralPath $workDir) {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Invoke-FetchMicrosoftOfficialIso {
+    param(
+        [string]$CacheRoot,
+        [string]$Language = "English (United States)"
+    )
+    Write-StepSub "Resolving official Windows 11 26H2 x64 ISO URL from Microsoft..."
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+
+    if (-not (Test-Path -LiteralPath $CacheRoot)) {
+        New-Item -ItemType Directory -Force -Path $CacheRoot | Out-Null
+    }
+
+    $existing = Get-ChildItem -LiteralPath $CacheRoot -Filter "*26H2*x64*.iso" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike "UUP_*" -and $_.Length -gt 4GB -and $_.LastWriteTime -gt (Get-Date).AddDays(-14) } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($existing) {
+        $sizeGb = [Math]::Round($existing.Length / 1GB, 2)
+        Write-StepOk "[Cache] Reusing official Microsoft ISO: $($existing.FullName) ($sizeGb GB)"
+        return $existing.FullName
+    }
+
+    try {
+        $ua       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        $pageUrl  = "https://www.microsoft.com/en-us/software-download/windows11"
+        $pageHtml = (Invoke-WebRequest -Uri $pageUrl -UseBasicParsing -UserAgent $ua -TimeoutSec 30 -ErrorAction Stop).Content
+
+        # Extract the latest Windows 11 multi-edition product ID from the official download page
+        $prodMatch = [regex]::Match($pageHtml, '<option\s+value="(\d+)"[^>]*>[^<]*Windows 11[^<]*</option>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $prodMatch.Success) {
+            Write-StepErr "Could not parse Windows 11 Product ID from Microsoft download page."
+            return $null
+        }
+        $productId = $prodMatch.Groups[1].Value
+        $sessionId = [Guid]::NewGuid().ToString()
+        $orgId     = "y6jn8c31"
+        $profileId = "606624d44113"
+
+        # Register session with Microsoft VLSC/PRSS endpoint
+        $whitelistUrl = "https://vlscppe.microsoft.com/tags?org_id=$orgId&session_id=$sessionId"
+        Invoke-WebRequest -Uri $whitelistUrl -UseBasicParsing -UserAgent $ua -TimeoutSec 20 -ErrorAction SilentlyContinue | Out-Null
+
+        # Query available SKU IDs for the product
+        $skuUrl  = "https://www.microsoft.com/software-download-connector/api/getskuinformationbyproductedition?profile=$profileId&ProductEditionId=$productId&SKU=undefined&friendlyFileName=undefined&Locale=en-US&sessionID=$sessionId"
+        $skuResp = Invoke-RestMethod -Uri $skuUrl -Headers @{ "User-Agent" = $ua; "Referer" = $pageUrl } -TimeoutSec 30 -ErrorAction Stop
+
+        $targetSku = $skuResp.Skus | Where-Object { $_.Language -eq $Language -or $_.LocalizedLanguage -like "*English*" } | Select-Object -First 1
+        if (-not $targetSku) {
+            Write-StepErr "Could not match '$Language' SKU from Microsoft API."
+            return $null
+        }
+
+        # Request 24-hour signed x64 ISO download link
+        $dlApiUrl = "https://www.microsoft.com/software-download-connector/api/GetProductDownloadLinksBySku?profile=$profileId&ProductEditionId=$productId&SKU=$($targetSku.Id)&friendlyFileName=undefined&Locale=en-US&sessionID=$sessionId"
+        $dlResp   = Invoke-RestMethod -Uri $dlApiUrl -Headers @{ "User-Agent" = $ua; "Referer" = $pageUrl } -TimeoutSec 30 -ErrorAction Stop
+
+        $x64Link = $dlResp.ProductDownloadOptions | Where-Object { $_.DownloadType -eq 1 -or $_.Uri -match 'x64' } | Select-Object -First 1
+        if (-not $x64Link -or [string]::IsNullOrWhiteSpace($x64Link.Uri)) {
+            Write-StepErr "Microsoft API did not return an x64 ISO download URL (IP may be rate-limited)."
+            return $null
+        }
+
+        $isoUri   = [string]$x64Link.Uri
+        $fileName = [System.IO.Path]::GetFileName(([Uri]$isoUri).LocalPath)
+        if ([string]::IsNullOrWhiteSpace($fileName) -or $fileName -notlike "*.iso") {
+            $fileName = "Windows11_26H2_Official_x64.iso"
+        }
+        $destIso = Join-Path $CacheRoot $fileName
+
+        Write-StepSub "Downloading official ISO ($fileName) from Microsoft CDN..."
+        if (-not (Invoke-DownloadFileRobust -Url $isoUri -DestinationPath $destIso -MinBytes 3GB -TimeoutSec 1800)) {
+            Write-StepErr "Failed to download official Microsoft ISO."
+            return $null
+        }
+
+        $sizeGb = [Math]::Round((Get-Item -LiteralPath $destIso).Length / 1GB, 2)
+        Write-StepOk "Downloaded official ISO: $destIso ($sizeGb GB)"
+        return $destIso
+    } catch {
+        Write-StepErr "Microsoft official ISO fetch failed: $($_.Exception.Message)"
+        return $null
+    }
+}
+function Get-ProtectedCbsPatterns {
+    return @(
+        "Package_for_RollupFix*",
+        "Package_for_ServicingStack*",
+        "Package_for_DotNetRollup*",
+        "Package_for_KB*",
+        "Package_*_for_KB*",
+        "*Enablement*",
+        "*Product-Data*",
+        "*UpdateTargeting*EKB*",
+        "*Edition*",
+        "*Branding*",
+        "*License*",
+        "*-merged-Package*",
+        "*-Wrapper*"
+    )
+}
+
 function Unlock-OfflineCbsPackages {
     param (
         [string]$MountPath,
@@ -147,14 +564,21 @@ function Unlock-OfflineCbsPackages {
         $AdminSID, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
     )
 
+    $BackupMap = @{}
+
     Ensure-HiveUnloaded "zSOFTWARE"
     reg load HKLM\zSOFTWARE "$MountPath\Windows\System32\config\SOFTWARE" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-StepWarn "Could not load offline SOFTWARE hive for CBS unlock."
+        return $BackupMap
+    }
+
     try {
         $CbsBaseKey  = "zSOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages"
         $AllPkgNames = @()
 
         $BaseHive = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($CbsBaseKey, $false)
-        if (-not $BaseHive) { return }
+        if (-not $BaseHive) { return $BackupMap }
         try {
             $AllPkgNames = $BaseHive.GetSubKeyNames()
         } finally {
@@ -162,16 +586,7 @@ function Unlock-OfflineCbsPackages {
             $BaseHive.Dispose()
         }
 
-        $ProtectedPrefixes = @(
-            "Package_for_RollupFix*",
-            "Package_for_ServicingStack*",
-            "Package_for_DotNetRollup*",
-            "Package_for_KB*",
-            "Package_*_for_KB*",
-            "*Enablement*",
-            "*Product-Data*EKB*",
-            "*UpdateTargeting*EKB*"
-        )
+        $ProtectedPrefixes = Get-ProtectedCbsPatterns
 
         $MatchedSet = New-Object System.Collections.Generic.HashSet[string]
         foreach ($PkgName in $AllPkgNames) {
@@ -190,98 +605,185 @@ function Unlock-OfflineCbsPackages {
         }
 
         foreach ($PkgName in $MatchedSet) {
-            $PkgRelativePath = "$CbsBaseKey\$PkgName"
+            try {
+                $PkgRelativePath = "$CbsBaseKey\$PkgName"
 
-            # Unlock Staged (80 / 0x50) or Installed (112 / 0x70) packages to protect WinSxS integrity
-            $StateOk  = $false
-            $ProbeKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($PkgRelativePath, $false)
-            if ($ProbeKey) {
+                $StateOk      = $false
+                $OrigVis      = $null
+                $OrigDef      = $null
+                $OwnersBackup = @()
+                $ProbeKey     = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($PkgRelativePath, $false)
+                if ($ProbeKey) {
+                    try {
+                        $CurState = $ProbeKey.GetValue("CurrentState")
+                        if ($null -ne $CurState -and ([int]$CurState -eq 112)) {
+                            $StateOk = $true
+                            $OrigVis = $ProbeKey.GetValue("Visibility")
+                            $OrigDef = $ProbeKey.GetValue("DefVis")
+                            if ($ProbeKey.GetSubKeyNames() -contains "Owners") {
+                                $OkProbe = $ProbeKey.OpenSubKey("Owners", $false)
+                                if ($OkProbe) {
+                                    try {
+                                        foreach ($vn in $OkProbe.GetValueNames()) {
+                                            $OwnersBackup += [PSCustomObject]@{
+                                                Name = $vn
+                                                Kind = $OkProbe.GetValueKind($vn)
+                                                Val  = $OkProbe.GetValue($vn)
+                                            }
+                                        }
+                                    } finally {
+                                        $OkProbe.Close()
+                                        $OkProbe.Dispose()
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        $ProbeKey.Close()
+                        $ProbeKey.Dispose()
+                    }
+                }
+                if (-not $StateOk) { continue }
+
+                $BackupMap[$PkgName] = [PSCustomObject]@{
+                    Visibility = $OrigVis
+                    DefVis     = $OrigDef
+                    Owners     = $OwnersBackup
+                }
+
+                $RegKey = $null
                 try {
-                    $CurState = $ProbeKey.GetValue("CurrentState")
-                    if ($null -ne $CurState -and ([int]$CurState -in @(80, 112))) {
-                        $StateOk = $true
+                    $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                        $PkgRelativePath,
+                        [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                        [System.Security.AccessControl.RegistryRights]::TakeOwnership
+                    )
+                    if ($RegKey) {
+                        $Acl = $RegKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
+                        $Acl.SetOwner($AdminSID)
+                        $RegKey.SetAccessControl($Acl)
                     }
                 } finally {
-                    $ProbeKey.Close()
-                    $ProbeKey.Dispose()
+                    if ($RegKey) { $RegKey.Close(); $RegKey.Dispose(); $RegKey = $null }
                 }
-            }
-            if (-not $StateOk) { continue }
 
-            $RegKey = $null
-            try {
-                $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-                    $PkgRelativePath,
-                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-                    [System.Security.AccessControl.RegistryRights]::TakeOwnership
-                )
-                if ($RegKey) {
-                    $Acl = $RegKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
-                    $Acl.SetOwner($AdminSID)
-                    $RegKey.SetAccessControl($Acl)
+                try {
+                    $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                        $PkgRelativePath,
+                        [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                        [System.Security.AccessControl.RegistryRights]::ChangePermissions
+                    )
+                    if ($RegKey) {
+                        $Acl = $RegKey.GetAccessControl()
+                        $Acl.AddAccessRule($AdminRule)
+                        $RegKey.SetAccessControl($Acl)
+                    }
+                } finally {
+                    if ($RegKey) { $RegKey.Close(); $RegKey.Dispose(); $RegKey = $null }
                 }
-            } finally {
-                if ($RegKey) { $RegKey.Close(); $RegKey.Dispose(); $RegKey = $null }
-            }
 
-            try {
-                $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
-                    $PkgRelativePath,
-                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-                    [System.Security.AccessControl.RegistryRights]::ChangePermissions
-                )
-                if ($RegKey) {
-                    $Acl = $RegKey.GetAccessControl()
-                    $Acl.AddAccessRule($AdminRule)
-                    $RegKey.SetAccessControl($Acl)
-                }
-            } finally {
-                if ($RegKey) { $RegKey.Close(); $RegKey.Dispose(); $RegKey = $null }
-            }
+                try {
+                    $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($PkgRelativePath, $true)
+                    if ($RegKey) {
+                        $RegKey.SetValue("Visibility", 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+                        $RegKey.DeleteValue("DefVis", $false)
 
-            try {
-                $RegKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($PkgRelativePath, $true)
-                if ($RegKey) {
-                    $RegKey.SetValue("Visibility", 1, [Microsoft.Win32.RegistryValueKind]::DWord)
-                    $RegKey.DeleteValue("DefVis", $false)
-
-                    if ($RegKey.GetSubKeyNames() -contains "Owners") {
-                        $OwnersKey = $null
-                        try {
-                            $OwnersKey = $RegKey.OpenSubKey(
-                                "Owners",
-                                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-                                [System.Security.AccessControl.RegistryRights]::TakeOwnership
-                            )
-                            if ($OwnersKey) {
-                                $OAcl = $OwnersKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
-                                $OAcl.SetOwner($AdminSID)
-                                $OwnersKey.SetAccessControl($OAcl)
+                        if ($RegKey.GetSubKeyNames() -contains "Owners") {
+                            $OwnersKey = $null
+                            try {
+                                $OwnersKey = $RegKey.OpenSubKey(
+                                    "Owners",
+                                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                                    [System.Security.AccessControl.RegistryRights]::TakeOwnership
+                                )
+                                if ($OwnersKey) {
+                                    $OAcl = $OwnersKey.GetAccessControl([System.Security.AccessControl.AccessControlSections]::None)
+                                    $OAcl.SetOwner($AdminSID)
+                                    $OwnersKey.SetAccessControl($OAcl)
+                                }
+                            } finally {
+                                if ($OwnersKey) { $OwnersKey.Close(); $OwnersKey.Dispose(); $OwnersKey = $null }
                             }
-                        } finally {
-                            if ($OwnersKey) { $OwnersKey.Close(); $OwnersKey.Dispose(); $OwnersKey = $null }
-                        }
 
-                        try {
-                            $OwnersKey = $RegKey.OpenSubKey(
-                                "Owners",
-                                [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-                                [System.Security.AccessControl.RegistryRights]::ChangePermissions
-                            )
-                            if ($OwnersKey) {
-                                $OAcl = $OwnersKey.GetAccessControl()
-                                $OAcl.AddAccessRule($AdminRule)
-                                $OwnersKey.SetAccessControl($OAcl)
+                            try {
+                                $OwnersKey = $RegKey.OpenSubKey(
+                                    "Owners",
+                                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+                                    [System.Security.AccessControl.RegistryRights]::ChangePermissions
+                                )
+                                if ($OwnersKey) {
+                                    $OAcl = $OwnersKey.GetAccessControl()
+                                    $OAcl.AddAccessRule($AdminRule)
+                                    $OwnersKey.SetAccessControl($OAcl)
+                                }
+                            } finally {
+                                if ($OwnersKey) { $OwnersKey.Close(); $OwnersKey.Dispose(); $OwnersKey = $null }
                             }
-                        } finally {
-                            if ($OwnersKey) { $OwnersKey.Close(); $OwnersKey.Dispose(); $OwnersKey = $null }
-                        }
 
-                        $RegKey.DeleteSubKeyTree("Owners", $false)
+                            $RegKey.DeleteSubKeyTree("Owners", $false)
+                        }
+                    }
+                } finally {
+                    if ($RegKey) { $RegKey.Close(); $RegKey.Dispose(); $RegKey = $null }
+                }
+            } catch {
+                continue
+            }
+        }
+    } finally {
+        Ensure-HiveUnloaded "zSOFTWARE"
+    }
+
+    return $BackupMap
+}
+
+function Restore-FailedCbsUnlocks {
+    param (
+        [string]$MountPath,
+        [hashtable]$BackupMap,
+        [string[]]$FailedPackages
+    )
+    if (-not $FailedPackages -or $FailedPackages.Count -eq 0) { return }
+
+    Ensure-HiveUnloaded "zSOFTWARE"
+    reg load HKLM\zSOFTWARE "$MountPath\Windows\System32\config\SOFTWARE" 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { return }
+
+    try {
+        $CbsBaseKey = "zSOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages"
+        foreach ($PkgName in $FailedPackages) {
+            if (-not $BackupMap.ContainsKey($PkgName)) { continue }
+            $Orig   = $BackupMap[$PkgName]
+            $PkgKey = $null
+            try {
+                $PkgKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$CbsBaseKey\$PkgName", $true)
+                if ($PkgKey) {
+                    if ($null -ne $Orig.Visibility) {
+                        $PkgKey.SetValue("Visibility", [int]$Orig.Visibility, [Microsoft.Win32.RegistryValueKind]::DWord)
+                    } else {
+                        $PkgKey.DeleteValue("Visibility", $false)
+                    }
+                    if ($null -ne $Orig.DefVis) {
+                        $PkgKey.SetValue("DefVis", [int]$Orig.DefVis, [Microsoft.Win32.RegistryValueKind]::DWord)
+                    }
+                    if ($Orig.Owners -and $Orig.Owners.Count -gt 0) {
+                        $OkKey = $PkgKey.CreateSubKey("Owners")
+                        if ($OkKey) {
+                            try {
+                                foreach ($entry in $Orig.Owners) {
+                                    $OkKey.SetValue($entry.Name, $entry.Val, $entry.Kind)
+                                }
+                            } finally {
+                                $OkKey.Close()
+                                $OkKey.Dispose()
+                            }
+                        }
                     }
                 }
+            } catch {
+                # Non-fatal restore error
             } finally {
-                if ($RegKey) { $RegKey.Close(); $RegKey.Dispose(); $RegKey = $null }
+                if ($PkgKey) { $PkgKey.Close(); $PkgKey.Dispose() }
             }
         }
     } finally {
@@ -298,7 +800,7 @@ function Get-OscdimgPath {
         "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\x86\Oscdimg\oscdimg.exe"
     )
     foreach ($candidate in $candidates) {
-        if (Test-Path $candidate) { return $candidate }
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
     }
     $cmd = Get-Command oscdimg.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) { return $cmd.Source }
@@ -306,7 +808,7 @@ function Get-OscdimgPath {
 }
 
 # ==============================================================================
-# Auto-LCU (Windows 11/10)
+# Auto-LCU (Windows 10 & Windows 11)
 # ==============================================================================
 function Invoke-AutoWindowsUpdate {
     param (
@@ -316,19 +818,28 @@ function Invoke-AutoWindowsUpdate {
         [string]$DisplayVersion,
         [bool]$IsLTSC = $false,
         [bool]$IncludePreview = $false,
-        [bool]$AllowWin10ESU = $false,
-        [string]$CacheDir
+        [bool]$AllowWindows10ESU = $false,
+        [string]$CacheDir,
+        [string]$ScratchDir,
+        [string]$DismExe = "dism.exe"
     )
 
-    $IsWin11     = ($Build -ge 22000)
-    $OsName      = if ($IsWin11) { "Windows 11" } else { "Windows 10" }
+    $IsWindows11 = ($Build -ge 22000)
+    $OsName      = if ($IsWindows11) { "Windows 11" } else { "Windows 10" }
     $EditionTag  = if ($IsLTSC) { "$OsName LTSC" } else { $OsName }
     $PreviewText = if ($IncludePreview) { "Stable + Preview" } else { "Stable LCU only" }
+
+    # Warn if servicing Windows 11 24H2+ Checkpoint LCUs with an older DISM binary
+    if ($Build -ge 26100) {
+        $dismBuild = (Get-FileVersionObj $DismExe).Build
+        if ($dismBuild -gt 0 -and $dismBuild -lt 26100) {
+            Write-StepWarn "Host DISM build ($dismBuild) is older than 26100 - Windows 11 24H2+ Checkpoint LCUs may fail (0x800f081e) unless Windows ADK 24H2+ is installed."
+        }
+    }
 
     Write-StepSub "Checking latest update for $EditionTag ($DisplayVersion) Build $Build.$UBR [$PreviewText]..."
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
-    # Windows 11 25H2 (26200) shares LCU servicing base with 24H2 (26100)
     $BuildRegex = if ($Build -eq 26200) { "26200|26100" } else { "$Build" }
     $ExcludePat = if ($IncludePreview) {
         'Server|ARM64|x86|Dynamic Update|\.NET|Hotpatch|Safe OS'
@@ -336,17 +847,25 @@ function Invoke-AutoWindowsUpdate {
         'Preview|Server|ARM64|x86|Dynamic Update|\.NET|Hotpatch|Safe OS'
     }
 
-    $candidates = New-Object System.Collections.Generic.List[object]
-    $seenGuids  = New-Object System.Collections.Generic.HashSet[string]
+    $candidates     = New-Object System.Collections.Generic.List[object]
+    $seenGuids      = New-Object System.Collections.Generic.HashSet[string]
+    $catalogErrors  = 0
+    $abortCatalog   = $false
 
     $QueryCatalogBlock = {
         param([string]$SearchTerm)
+        if ($abortCatalog) { return }
         $SearchUrl = "https://www.catalog.update.microsoft.com/Search.aspx?q=" + [Uri]::EscapeDataString($SearchTerm)
         Write-StepInfo "Querying Catalog: $SearchTerm"
         try {
-            $req = Invoke-WebRequest -Uri $SearchUrl -UseBasicParsing -TimeoutSec 25
+            $req = Invoke-WebRequest -Uri $SearchUrl -UseBasicParsing -TimeoutSec 15
         } catch {
+            $catalogErrors++
             Write-StepWarn "Microsoft Update Catalog unreachable: $($_.Exception.Message)"
+            if ($catalogErrors -ge 3) {
+                Write-StepWarn "Catalog failed 3 consecutive requests - aborting update lookup."
+                $abortCatalog = $true
+            }
             return
         }
 
@@ -360,12 +879,17 @@ function Invoke-AutoWindowsUpdate {
             $km    = [regex]::Match($title, "(KB\d+)", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
             $dm    = [regex]::Match($title, "\b(\d{4})-(\d{2})\b")
 
-            # Filter ESU updates on non-LTSC Windows 10
+            $anyBuildMatch = [regex]::Match($title, '\((\d{5})\.(\d+)\)')
+            if ($anyBuildMatch.Success -and ($anyBuildMatch.Groups[1].Value -notmatch "^(?:$BuildRegex)$")) {
+                continue
+            }
+
             $isEsu = ($title -match '\bESU\b|Extended Security')
-            if ($isEsu -and (-not $IsWin11) -and (-not $IsLTSC) -and (-not $AllowWin10ESU)) { continue }
+            if ($isEsu -and (-not $IsWindows11) -and (-not $IsLTSC) -and (-not $AllowWindows10ESU)) { continue }
 
             $matchesTarget = $um.Success -or (
-                -not [string]::IsNullOrWhiteSpace($DisplayVersion) -and
+                (-not $anyBuildMatch.Success) -and
+                (-not [string]::IsNullOrWhiteSpace($DisplayVersion)) -and
                 $title -match "$([regex]::Escape($OsName)).*version\s+$([regex]::Escape($DisplayVersion))\b"
             )
 
@@ -384,15 +908,16 @@ function Invoke-AutoWindowsUpdate {
         }
     }
 
-    # Phase A: Narrow month-scoped queries for recent 3 months
+    # Phase A: Query the most recent 3 months
     $Now = Get-Date
     for ($offset = 0; $offset -lt 3; $offset++) {
+        if ($abortCatalog) { break }
         $dt    = $Now.AddMonths(-$offset)
         $ym    = $dt.ToString("yyyy-MM")
         $ymInt = [int]$dt.ToString("yyyyMM")
 
         $monthQueries = New-Object System.Collections.Generic.List[string]
-        if ($IsWin11) {
+        if ($IsWindows11) {
             $monthQueries.Add("$ym Security Update $Build")
             if ($IncludePreview) { $monthQueries.Add("$ym Preview Update $Build") }
             if ($Build -eq 26200) {
@@ -418,8 +943,8 @@ function Invoke-AutoWindowsUpdate {
         if ($monthHits.Count -gt 0) { break }
     }
 
-    # Phase B: Fallback year queries (for EOL branches like non-ESU Windows 10 22H2 older than 3 months)
-    if ($candidates.Count -eq 0) {
+    # Phase B: Fallback year-scoped queries for EOL branches older than 3 months
+    if ($candidates.Count -eq 0 -and (-not $abortCatalog)) {
         $CurYear         = $Now.Year
         $PrevYear        = $CurYear - 1
         $fallbackQueries = New-Object System.Collections.Generic.List[string]
@@ -441,7 +966,7 @@ function Invoke-AutoWindowsUpdate {
         return $false
     }
 
-    # Rank strictly by DateScore DESC first
+    # Rank candidates by release date first, then by UBR
     $rankedCandidates = @(
         $candidates | Sort-Object -Property @(
             @{ Expression = { $_.DateScore }; Descending = $true },
@@ -449,9 +974,9 @@ function Invoke-AutoWindowsUpdate {
         )
     )
 
-    # Snapshot installed packages
+    # Snapshot already-installed packages to avoid re-downloading current KB
     $installedPkgNames = @(
-        Get-WindowsPackage -Path $MountPath -ErrorAction SilentlyContinue |
+        Get-WindowsPackage -Path $MountPath -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue |
         Where-Object { $_.PackageState -eq "Installed" } |
         ForEach-Object { $_.PackageName }
     )
@@ -481,7 +1006,7 @@ function Invoke-AutoWindowsUpdate {
                                     -ContentType "application/x-www-form-urlencoded" `
                                     -UseBasicParsing `
                                     -Headers @{ Referer = "https://www.catalog.update.microsoft.com/" } `
-                                    -TimeoutSec 25
+                                    -TimeoutSec 20
             $foundUrls = @(
                 [regex]::Matches($dlg.Content, 'https?://[^\s<>''"]+?\.(?:msu|cab)') |
                 ForEach-Object { $_.Value } |
@@ -512,7 +1037,7 @@ function Invoke-AutoWindowsUpdate {
 
     $FolderTag    = if ($latestLcu.UBR -gt 0) { "${Build}_$($latestLcu.UBR)" } elseif ($latestLcu.KB) { "${Build}_$($latestLcu.KB)" } else { "${Build}_$($latestLcu.DateScore)" }
     $TargetFolder = Join-Path $CacheDir $FolderTag
-    if (-not (Test-Path $TargetFolder)) {
+    if (-not (Test-Path -LiteralPath $TargetFolder)) {
         New-Item -ItemType Directory -Force -Path $TargetFolder | Out-Null
     }
 
@@ -522,20 +1047,20 @@ function Invoke-AutoWindowsUpdate {
         $destPath = Join-Path $TargetFolder $fileName
         $tmpPath  = "$destPath.tmp"
 
-        if ((Test-Path $destPath) -and ((Get-Item $destPath).Length -gt 102400)) {
-            $sizeMb = [Math]::Round((Get-Item $destPath).Length / 1MB, 1)
+        if ((Test-Path -LiteralPath $destPath) -and ((Get-Item -LiteralPath $destPath).Length -gt 102400)) {
+            $sizeMb = [Math]::Round((Get-Item -LiteralPath $destPath).Length / 1MB, 1)
             Write-StepOk "[Cache] $fileName ($sizeMb MB)"
             $DownloadedCount++
             continue
         }
 
-        if (Test-Path $tmpPath) { Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
         Write-StepSub "Downloading $fileName..."
 
         $ok = $false
         if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-            & curl.exe -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 -o "$tmpPath" "$url" | Out-Null
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $tmpPath) -and ((Get-Item $tmpPath).Length -gt 102400)) {
+            & curl.exe -sS -L --fail --retry 3 --retry-delay 5 --connect-timeout 30 -o "$tmpPath" "$url" 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpPath) -and ((Get-Item -LiteralPath $tmpPath).Length -gt 102400)) {
                 $ok = $true
             }
         }
@@ -548,19 +1073,19 @@ function Invoke-AutoWindowsUpdate {
                     $wc = New-Object System.Net.WebClient
                     $wc.DownloadFile($url, $tmpPath)
                 }
-                $ok = (Test-Path $tmpPath) -and ((Get-Item $tmpPath).Length -gt 102400)
+                $ok = (Test-Path -LiteralPath $tmpPath) -and ((Get-Item -LiteralPath $tmpPath).Length -gt 102400)
             } catch {
                 Write-StepErr "Download failed for ${fileName}: $($_.Exception.Message)"
             }
         }
 
         if ($ok) {
-            Move-Item -Path $tmpPath -Destination $destPath -Force
-            $sizeMb = [Math]::Round((Get-Item $destPath).Length / 1MB, 1)
+            Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
+            $sizeMb = [Math]::Round((Get-Item -LiteralPath $destPath).Length / 1MB, 1)
             Write-StepOk "Downloaded $fileName ($sizeMb MB)"
             $DownloadedCount++
         } else {
-            if (Test-Path $tmpPath) { Remove-Item $tmpPath -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
         }
     }
 
@@ -571,7 +1096,7 @@ function Invoke-AutoWindowsUpdate {
 
     Write-StepSub "Integrating update package(s) into install.wim (this may take a few minutes)..."
 
-    $allPkgs = @(Get-ChildItem -Path $TargetFolder -File | Where-Object { $_.Extension -in @('.msu', '.cab') })
+    $allPkgs = @(Get-ChildItem -LiteralPath $TargetFolder -File | Where-Object { $_.Extension -in @('.msu', '.cab') })
     $ssuPkgs = @($allPkgs | Where-Object { $_.Name -match 'ssu' })
     $mainMsu = $null
     if (-not [string]::IsNullOrWhiteSpace($latestLcu.KB)) {
@@ -582,13 +1107,13 @@ function Invoke-AutoWindowsUpdate {
     $exitCode = 0
     foreach ($ssu in $ssuPkgs) {
         Write-StepInfo "Applying Servicing Stack Update: $($ssu.Name)"
-        dism.exe /Image:"$MountPath" /Add-Package /PackagePath:"$($ssu.FullName)" /Quiet /NoRestart | Out-Null
+        & $DismExe /Image:"$MountPath" /ScratchDir:"$ScratchDir" /Add-Package /PackagePath:"$($ssu.FullName)" /Quiet /NoRestart | Out-Null
         if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { $exitCode = $LASTEXITCODE }
     }
 
     if ($mainMsu) {
         Write-StepInfo "Applying target LCU (checkpoints auto-resolved): $($mainMsu.Name)"
-        dism.exe /Image:"$MountPath" /Add-Package /PackagePath:"$($mainMsu.FullName)" /Quiet /NoRestart | Out-Null
+        & $DismExe /Image:"$MountPath" /ScratchDir:"$ScratchDir" /Add-Package /PackagePath:"$($mainMsu.FullName)" /Quiet /NoRestart | Out-Null
         if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { $exitCode = $LASTEXITCODE }
     } else {
         $restPkgs = $allPkgs | Where-Object { $_.Name -notmatch 'ssu' } | Sort-Object {
@@ -597,7 +1122,7 @@ function Invoke-AutoWindowsUpdate {
         }
         foreach ($pkg in $restPkgs) {
             Write-StepInfo "Applying $($pkg.Name)..."
-            dism.exe /Image:"$MountPath" /Add-Package /PackagePath:"$($pkg.FullName)" /Quiet /NoRestart | Out-Null
+            & $DismExe /Image:"$MountPath" /ScratchDir:"$ScratchDir" /Add-Package /PackagePath:"$($pkg.FullName)" /Quiet /NoRestart | Out-Null
             if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { $exitCode = $LASTEXITCODE }
         }
     }
@@ -612,45 +1137,104 @@ function Invoke-AutoWindowsUpdate {
 }
 
 # ==============================================================================
-# Admin checking & Build configuration
+# Administrator Check & Build Configuration
 # ==============================================================================
 if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-StepErr "Please run PowerShell with Administrator privileges."
-    Pause
+    if (-not $script:IsAutoRun) { Pause }
     Exit 1
 }
 
-Clear-Host
-Write-Banner
+# Resolve effective script version from parameter, adjacent VERSION file, or channel default
+if ([string]::IsNullOrWhiteSpace($ScriptVersion)) {
+    $verFilePath = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { Join-Path $PSScriptRoot "VERSION" } else { "" }
+    if (-not [string]::IsNullOrWhiteSpace($verFilePath) -and (Test-Path -LiteralPath $verFilePath -PathType Leaf)) {
+        $rawVer = (Get-Content -LiteralPath $verFilePath -Raw).Trim()
+        $ScriptVersion = if (-not [string]::IsNullOrWhiteSpace($rawVer)) { $rawVer } else { $script:DefaultVersion }
+    } else {
+        $ScriptVersion = $script:DefaultVersion
+    }
+}
+if ([string]::IsNullOrWhiteSpace($IsoSourceChoice)) { $IsoSourceChoice = $script:DefaultIsoSource }
+if ([string]::IsNullOrWhiteSpace($FinalISO))        { $FinalISO        = $script:DefaultFinalIso }
 
-$Workspace  = Read-Input "Workspace directory" "C:\NautilusBuilder"
-$MountDir   = Join-Path $Workspace "Mount"
-$ExtractDir = Join-Path $Workspace "Extract"
+if (-not $script:IsAutoRun) { Clear-Host }
+Write-Banner "$script:ChannelName $ScriptVersion"
 
-$IsoPath = Read-Input "Windows 10/11 or LTSC ISO path (e.g. C:\Windows.iso)"
-if (-not (Test-Path $IsoPath -PathType Leaf)) {
-    Write-StepErr "ISO file not found at '$IsoPath'."
-    Exit 1
+$DismExe            = Get-BestDismPath
+$HostBuild          = Get-HostBuildNumber
+$ScriptVersionLabel = $ScriptVersion
+
+if (-not $script:IsAutoRun) {
+    $Workspace = Read-Input "Workspace directory" $Workspace
+}
+$MountDir        = Join-Path $Workspace "Mount"
+$WindowsReDir    = Join-Path $Workspace "WindowsRemount"
+$ScratchDir      = Join-Path $Workspace "Scratch"
+$ExtractDir      = Join-Path $Workspace "Extract"
+$WorkspaceParent = Split-Path ($Workspace.TrimEnd('\')) -Parent
+if ([string]::IsNullOrWhiteSpace($WorkspaceParent)) { $WorkspaceParent = $Workspace }
+$UpdateCacheDir  = Join-Path $WorkspaceParent "NautilusUpdatesCache"
+$IsoCacheDir     = Join-Path $WorkspaceParent "NautilusIsoCache"
+
+if (-not $script:IsAutoRun) {
+    Write-Host ""
+    Write-Host "$script:Pink$script:cArrow$script:Reset ${script:White}Select Windows 11 26H2 / LTSC ISO source$script:Reset"
+    Write-Host "    $script:Muted[1] $script:UupOptionLabel$script:Reset"
+    Write-Host "    $script:Muted[2] Auto-download Windows 11 26H2 Official ISO from Microsoft$script:Reset"
+    Write-Host "    $script:Muted[3] Use local ISO file on this PC$script:Reset"
+    $IsoSourceChoice = Read-Input "Select ISO source [1-3]" $IsoSourceChoice
 }
 
-$FinalISO = Read-Input "Output ISO path" "C:\Nautilus.iso"
+$IsoSourceLabel = switch ($IsoSourceChoice) {
+    "1"     { $script:UupSummaryLabel }
+    "2"     { "Microsoft Official (Windows 11 26H2)" }
+    default { $IsoSourceChoice = "3"; "Local ISO File" }
+}
 
-$CompressionChoice = Read-Input "Image compression [1] WIM (Fast)  [2] ESD (Compact)" "1"
-$CompressionLabel  = if ($CompressionChoice -eq "2") { "ESD (Recovery)" } else { "WIM (Max)" }
+if ($IsoSourceChoice -eq "3") {
+    if (-not $script:IsAutoRun) {
+        $IsoPath = Read-Input "Windows 10/11 or LTSC ISO path (e.g. C:\Windows.iso)" $IsoPath
+    }
+    if ([string]::IsNullOrWhiteSpace($IsoPath) -or -not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) {
+        Write-StepErr "ISO file not found at '$IsoPath'."
+        Exit 1
+    }
+    if (Test-IsSubPath $IsoPath $Workspace) {
+        Write-StepErr "Source ISO cannot be inside Workspace '$Workspace' (Phase 01 wipes Workspace). Move it outside."
+        Exit 1
+    }
+}
 
-$UseDriverInjection = (Read-Input "Inject hardware drivers? [Y/N]" "N").ToUpperInvariant() -eq "Y"
-$AutoScanDrivers    = $false
-$DriverFolder       = ""
+if (-not $script:IsAutoRun) {
+    $FinalISO          = Read-Input "Output ISO path" $FinalISO
+    $CompressionChoice = Read-Input "Image compression [1] WIM (Fast)  [2] ESD (Compact)" $CompressionChoice
+}
+if (Test-IsSubPath $FinalISO $Workspace) {
+    Write-StepErr "Output ISO cannot be inside Workspace '$Workspace' (it would be wiped during cleanup). Choose another path."
+    Exit 1
+}
+$CompressionLabel = if ($CompressionChoice -eq "2") { "ESD (Recovery)" } else { "WIM (Max)" }
 
+$UseDriverInjection   = [bool]$InjectDrivers
+$AutoScanDrivers      = $false
+$AllowUnsignedDrivers = [bool]$AllowUnsignedDrivers
+
+if (-not $script:IsAutoRun) {
+    $UseDriverInjection = (Read-Input "Inject hardware drivers? [Y/N]" "N").ToUpperInvariant() -eq "Y"
+}
 if ($UseDriverInjection) {
-    $DriverInput = Read-Input "Driver folder (leave blank to export from current host)"
+    $DriverInput = if (-not $script:IsAutoRun) {
+        Read-Input "Driver folder (leave blank to export from current host)"
+    } else {
+        $DriverFolder
+    }
+
     if ([string]::IsNullOrWhiteSpace($DriverInput)) {
         $AutoScanDrivers = $true
         $DriverFolder    = Join-Path $Workspace "AutoDrivers"
-    } elseif (Test-Path $DriverInput -PathType Container) {
-        $FullWs  = [System.IO.Path]::GetFullPath($Workspace).TrimEnd('\')
-        $FullDrv = [System.IO.Path]::GetFullPath($DriverInput).TrimEnd('\')
-        if ($FullDrv -eq $FullWs -or $FullDrv.StartsWith("$FullWs\", [System.StringComparison]::OrdinalIgnoreCase)) {
+    } elseif (Test-Path -LiteralPath $DriverInput -PathType Container) {
+        if (Test-IsSubPath $DriverInput $Workspace) {
             Write-StepErr "Driver folder cannot be inside Workspace (it would be wiped during cleanup). Move it outside '$Workspace'."
             Exit 1
         }
@@ -659,55 +1243,81 @@ if ($UseDriverInjection) {
         Write-StepWarn "Driver folder not found - driver injection disabled."
         $UseDriverInjection = $false
     }
+
+    if ($UseDriverInjection -and (-not $script:IsAutoRun)) {
+        $AllowUnsignedDrivers = (Read-Input "  Allow unsigned drivers (/ForceUnsigned - not recommended for Secure Boot)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
+    }
 }
 
-$UseNetFx3         = (Read-Input "Integrate .NET Framework 3.5 (offline SxS)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
-$UseHardwareBypass = (Read-Input "Enable Win11 hardware bypass (TPM/CPU/Secure Boot)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
-$UseAutoUpdate     = (Read-Input "Auto-download & integrate latest Windows Updates (LCU)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
-$IncludePreview    = $false
-$AllowWin10ESU     = $false
-if ($UseAutoUpdate) {
-    $IncludePreview = (Read-Input "  Include optional Preview updates (newest C-week build)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
-    $AllowWin10ESU  = (Read-Input "  Allow Windows 10 22H2 ESU updates (post-Oct 2025)? (Answer if you're building Windows 10) [Y/N]" "N").ToUpperInvariant() -eq "Y"
+if (-not $script:IsAutoRun) {
+    $UseNetFx3           = (Read-Input "Integrate .NET Framework 3.5 (offline SxS)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
+    $UseHardwareBypass   = (Read-Input "Enable Windows 11 hardware bypass (TPM/CPU/Secure Boot)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
+    $UseCompactWindowsRE = (Read-Input "Safely compact Windows Recovery Environment image (ResetBase + max compression)? [Y/N]" "Y").ToUpperInvariant() -eq "Y"
+    $UseAutoUpdate       = (Read-Input "Auto-download & integrate latest Windows Updates (LCU)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
+    $IncludePreview      = $false
+    $AllowWindows10ESU   = $false
+    if ($UseAutoUpdate) {
+        $IncludePreview    = (Read-Input "  Include optional Preview updates (newest C-week build)? [Y/N]" "N").ToUpperInvariant() -eq "Y"
+        $AllowWindows10ESU = (Read-Input "  Allow Windows 10 22H2 ESU updates (post-Oct 2025)? (Answer if building Windows 10) [Y/N]" "N").ToUpperInvariant() -eq "Y"
+    }
+
+    $UseCustomWallpaper = (Read-Input "Apply PastelPink Nautilus wallpapers? [Y/N]" "Y").ToUpperInvariant() -eq "Y"
+    $UseVcRedist        = (Read-Input "Bundle Visual C++ Redistributable (2015-2022 x64 & x86)? [Y/N]" "Y").ToUpperInvariant() -eq "Y"
+
+    Write-Host ""
+    Write-Host "$script:Pink$script:cArrow$script:Reset ${script:White}Post-install offline browser$script:Reset $script:Muted(Edge is removed)$script:Reset"
+    Write-Host "    $script:Muted[0] None   [1] Brave   [2] Firefox   [3] Chrome$script:Reset"
+    $BrowserChoice = Read-Input "Select browser [0-3]" $BrowserChoice
+} else {
+    $UseNetFx3           = [bool]$NetFx3
+    $UseHardwareBypass   = [bool]$HardwareBypass
+    $UseCompactWindowsRE = (-not [bool]$SkipCompactWindowsRE)
+    $UseAutoUpdate       = [bool]$AutoUpdate
+    $IncludePreview      = [bool]$IncludePreview
+    $AllowWindows10ESU   = [bool]$AllowWindows10ESU
+    $UseCustomWallpaper  = (-not [bool]$NoCustomWallpaper)
+    $UseVcRedist         = (-not [bool]$NoVcRedist)
 }
 
-$UseCustomWallpaper = (Read-Input "Apply PastelPink Nautilus wallpapers? [Y/N]" "Y").ToUpperInvariant() -eq "Y"
-$UseVcRedist = (Read-Input "Bundle Visual C++ Redistributable (2015-2022 x64 & x86)? [Y/N]" "Y").ToUpperInvariant() -eq "Y"
-
-Write-Host ""
-Write-Host "$script:Pink$script:cArrow$script:Reset Post-install offline browser $script:Muted(Edge is removed)$script:Reset"
-Write-Host "    $script:Muted[0] None   [1] Brave   [2] Firefox   [3] Chrome$script:Reset"
-$BrowserChoice = Read-Input "Select browser [0-3]" "1"
-$BrowserLabel  = switch ($BrowserChoice) {
-    "1"     { "Brave (Standalone)" }
+$BrowserLabel = switch ($BrowserChoice) {
+    "1"     { "Brave (Standalone Machine-Scope)" }
     "2"     { "Firefox (Offline)" }
     "3"     { "Chrome (Enterprise MSI)" }
     default { $BrowserChoice = "0"; "None" }
 }
 
-$OriginalIsoBytes = (Get-Item $IsoPath).Length
-$DriverDisplay    = if (-not $UseDriverInjection) { "Disabled" } elseif ($AutoScanDrivers) { "Auto-export from host" } else { $DriverFolder }
-$UpdateDisplay    = if (-not $UseAutoUpdate) {
+$DriverDisplay = if (-not $UseDriverInjection) {
+    "Disabled"
+} else {
+    $baseDrv = if ($AutoScanDrivers) { "Auto-export from host" } else { $DriverFolder }
+    if ($AllowUnsignedDrivers) { "$baseDrv (+ForceUnsigned)" } else { "$baseDrv (Signed only)" }
+}
+$UpdateDisplay = if (-not $UseAutoUpdate) {
     "Disabled"
 } else {
     $flags = @()
     $flags += if ($IncludePreview) { "Stable+Preview" } else { "Stable" }
-    if ($AllowWin10ESU) { $flags += "ESU" }
+    if ($AllowWindows10ESU) { $flags += "ESU" }
     "Auto-LCU (" + ($flags -join ", ") + ")"
 }
 
 $cfgLine = ([string]$script:cH) * 58
 Write-Host ""
 Write-Host "$script:Pink  $script:cTL$cfgLine$script:cTR$script:Reset"
-Write-Host "$script:Pink  $script:cV$script:Reset  $script:Lav Build Configuration Summary$script:Reset"
+Write-Host "$script:Pink  $script:cV$script:Reset  ${script:Lav}Build Configuration Summary ($script:ChannelName $ScriptVersionLabel)$script:Reset"
 Write-Host "$script:Pink  $script:cLM$cfgLine$script:cRM$script:Reset"
-Write-Host "$script:Pink  $script:cV$script:Reset  Workspace        : $script:Muted$Workspace$script:Reset"
-Write-Host "$script:Pink  $script:cV$script:Reset  Source ISO       : $script:Muted$IsoPath$script:Reset"
-Write-Host "$script:Pink  $script:cV$script:Reset  Output ISO       : $script:Muted$FinalISO$script:Reset"
+Write-Host "$script:Pink  $script:cV$script:Reset  DISM Binary      : $script:White$DismExe$script:Reset"
+Write-Host "$script:Pink  $script:cV$script:Reset  Workspace        : $script:White$Workspace$script:Reset"
+Write-Host "$script:Pink  $script:cV$script:Reset  ISO Source       : $script:White$IsoSourceLabel$script:Reset"
+if ($IsoSourceChoice -eq "3") {
+    Write-Host "$script:Pink  $script:cV$script:Reset  Source ISO       : $script:White$IsoPath$script:Reset"
+}
+Write-Host "$script:Pink  $script:cV$script:Reset  Output ISO       : $script:White$FinalISO$script:Reset"
 Write-Host "$script:Pink  $script:cV$script:Reset  Compression      : $script:White$CompressionLabel$script:Reset"
 Write-Host "$script:Pink  $script:cV$script:Reset  Drivers          : $script:White$DriverDisplay$script:Reset"
 Write-Host "$script:Pink  $script:cV$script:Reset  .NET 3.5 (SxS)   : $script:White$(if ($UseNetFx3) {'Enabled'} else {'Disabled'})$script:Reset"
-Write-Host "$script:Pink  $script:cV$script:Reset  Hardware Bypass  : $script:White$(if ($UseHardwareBypass) {'Enabled (Win11 only)'} else {'Disabled'})$script:Reset"
+Write-Host "$script:Pink  $script:cV$script:Reset  Hardware Bypass  : $script:White$(if ($UseHardwareBypass) {'Enabled (Windows 11 only)'} else {'Disabled'})$script:Reset"
+Write-Host "$script:Pink  $script:cV$script:Reset  Compact Recovery : $script:White$(if ($UseCompactWindowsRE) {'Enabled (Safe ResetBase)'} else {'Disabled'})$script:Reset"
 Write-Host "$script:Pink  $script:cV$script:Reset  Windows Updates  : $script:White$UpdateDisplay$script:Reset"
 Write-Host "$script:Pink  $script:cV$script:Reset  Wallpapers       : $script:White$(if ($UseCustomWallpaper) {'Nautilus Custom'} else {'Windows Default'})$script:Reset"
 Write-Host "$script:Pink  $script:cV$script:Reset  Offline Browser  : $script:White$BrowserLabel$script:Reset"
@@ -715,14 +1325,41 @@ Write-Host "$script:Pink  $script:cV$script:Reset  VC++ Redist      : $script:Wh
 Write-Host "$script:Pink  $script:cBL$cfgLine$script:cBR$script:Reset"
 Write-Host ""
 
-if ((Read-Input "Start build now? [Y/N]" "Y").ToUpperInvariant() -ne "Y") {
-    Write-StepWarn "Build cancelled."
-    Exit 0
+if (-not $script:IsAutoRun) {
+    if ((Read-Input "Start build now? [Y/N]" "Y").ToUpperInvariant() -ne "Y") {
+        Write-StepWarn "Build cancelled."
+        Exit 0
+    }
 }
 
-$DefenderExcluded = $false
-try {
+# Choosing preferred ISO source upto users
+if ($IsoSourceChoice -eq "1") {
+    Write-Host ""
+    Write-StepSub "Preparing base ISO via $script:UupSummaryLabel..."
+    $IsoPath = Invoke-FetchUupDumpIso -CacheRoot $IsoCacheDir `
+        -SearchQuery $script:UupSearchQuery -BuildRegex $script:UupBuildRegex `
+        -AllowInsider $script:UupAllowInsider -Language "en-us" -Edition "professional"
+    if ([string]::IsNullOrWhiteSpace($IsoPath) -or -not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) {
+        Write-StepErr "Failed to obtain base ISO from UUP dump."
+        Exit 1
+    }
+} elseif ($IsoSourceChoice -eq "2") {
+    Write-Host ""
+    Write-StepSub "Preparing lastest Windows 11 Official ISO from Microsoft..."
+    $IsoPath = Invoke-FetchMicrosoftOfficialIso -CacheRoot $IsoCacheDir -Language "English (United States)"
+    if ([string]::IsNullOrWhiteSpace($IsoPath) -or -not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) {
+        Write-StepErr "Failed to obtain official Windows 11 26H2 ISO from Microsoft."
+        Exit 1
+    }
+}
 
+$OriginalIsoBytes = (Get-Item -LiteralPath $IsoPath).Length
+
+$DefenderExclusions = New-Object System.Collections.Generic.List[string]
+$OrigTemp           = $env:TEMP
+$OrigTmp            = $env:TMP
+Set-ConsoleQuickEdit $false
+try {
 # ==============================================================================
 # [01/15] Workspace Cleanup & Driver Preparation
 # ==============================================================================
@@ -731,28 +1368,51 @@ Write-Phase 1 "Preparing workspace & driver staging"
 foreach ($h in @("zCOMPONENTS", "zDEFAULT", "zNTUSER", "zSOFTWARE", "zUSRCLASS", "zSYSTEM")) {
     reg unload "HKLM\$h" 2>$null | Out-Null
 }
-if (Test-Path "$MountDir\Windows") {
-    dism.exe /Unmount-Image /MountDir:"$MountDir" /Discard /Quiet | Out-Null
+foreach ($mDir in @($WindowsReDir, $MountDir)) {
+    if (Test-Path "$mDir\Windows") {
+        & $DismExe /Unmount-Image /MountDir:"$mDir" /Discard /Quiet | Out-Null
+    }
 }
-dism.exe /Cleanup-Wim /Quiet | Out-Null
-dism.exe /Cleanup-Mountpoints /Quiet | Out-Null
+& $DismExe /Cleanup-Wim /Quiet | Out-Null
+& $DismExe /Cleanup-Mountpoints /Quiet | Out-Null
 
-if (Test-Path $Workspace) {
-    Remove-Item -Path $Workspace -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $Workspace) {
+    attrib.exe -R -H -S "$Workspace\*.*" /S /D 2>$null | Out-Null
+    Remove-Item -LiteralPath $Workspace -Recurse -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
 }
 
-New-Item -ItemType Directory -Force -Path $MountDir   | Out-Null
-New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
+New-Item -ItemType Directory -Force -Path $MountDir     | Out-Null
+New-Item -ItemType Directory -Force -Path $WindowsReDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ScratchDir   | Out-Null
+New-Item -ItemType Directory -Force -Path $ExtractDir   | Out-Null
 
-Add-MpPreference -ExclusionPath "$Workspace" -ErrorAction SilentlyContinue | Out-Null
-$DefenderExcluded = $true
-Write-StepOk "Workspace ready."
+foreach ($mDir in @($MountDir, $WindowsReDir)) {
+    $leftover = @(Get-ChildItem -LiteralPath $mDir -Force -ErrorAction SilentlyContinue)
+    if ($leftover.Count -gt 0) {
+        Write-StepErr "Mount directory '$mDir' is not empty (likely locked by a previous failed mount). Reboot or choose a fresh Workspace."
+        Exit 1
+    }
+}
+
+$pathsToExclude = @($Workspace)
+if ($UseAutoUpdate) { $pathsToExclude += $UpdateCacheDir }
+foreach ($exPath in $pathsToExclude) {
+    try {
+        Add-MpPreference -ExclusionPath "$exPath" -ErrorAction Stop | Out-Null
+        $DefenderExclusions.Add($exPath)
+    } catch {
+        # Defender may be disabled or unavailable on stripped host installations
+    }
+}
+$env:TEMP = $ScratchDir
+$env:TMP  = $ScratchDir
+Write-StepOk "Workspace & isolated DISM scratch directory ready."
 
 $BootDriverFolder = Join-Path $Workspace "BootDrivers"
 if ($UseDriverInjection) {
     if ($AutoScanDrivers) {
-        Write-StepInfo "Exporting third-party drivers from host system..."
+        Write-StepInfo "Exporting third-party drivers from host system (Host Build $HostBuild)..."
         New-Item -ItemType Directory -Force -Path $DriverFolder | Out-Null
         try {
             Export-WindowsDriver -Online -Destination $DriverFolder -ErrorAction Stop | Out-Null
@@ -765,36 +1425,61 @@ if ($UseDriverInjection) {
 
     if ($UseDriverInjection) {
         New-Item -ItemType Directory -Force -Path $BootDriverFolder | Out-Null
-        $BootCriticalClasses = @('SCSIAdapter', 'HDC', 'Volume', 'USB', 'Net', 'HIDClass', 'Mouse', 'Keyboard', 'System')
-        Write-StepInfo "Filtering boot-critical drivers (NVMe/Storage/USB/Net) for boot.wim..."
-        $AllInfs = Get-ChildItem -Path $DriverFolder -Recurse -Filter "*.inf" -File -ErrorAction SilentlyContinue
+        $BootCriticalClasses = @('SCSIAdapter', 'HDC', 'Volume', 'USB', 'USBDevice', 'HIDClass', 'Mouse', 'Keyboard')
+        Write-StepInfo "Filtering boot-critical drivers (NVMe/Storage/USB/HID) for boot.wim..."
+
+        $NormDriverRoot = [System.IO.Path]::GetFullPath($DriverFolder).TrimEnd('\')
+        $CopiedDirs     = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $StagedDirIdx   = 0
+        $AllInfs        = Get-ChildItem -LiteralPath $DriverFolder -Recurse -Filter "*.inf" -File -ErrorAction SilentlyContinue
 
         foreach ($Inf in $AllInfs) {
-            $Header = Get-Content -Path $Inf.FullName -TotalCount 300 -ErrorAction SilentlyContinue
+            $Header = Get-Content -LiteralPath $Inf.FullName -TotalCount 300 -ErrorAction SilentlyContinue
             $ClassMatch = $Header | Select-String -Pattern '^\s*Class\s*=\s*"?([a-zA-Z0-9_\-]+)"?' |
                 Where-Object { $_.Line -notmatch 'ClassGuid' } | Select-Object -First 1
             if ($ClassMatch) {
                 $DriverClass = $ClassMatch.Matches[0].Groups[1].Value.Trim()
                 if ($BootCriticalClasses -contains $DriverClass) {
-                    $FolderKey  = "$($Inf.BaseName)_$([Math]::Abs($Inf.Directory.FullName.GetHashCode()))"
-                    $DestSubDir = Join-Path $BootDriverFolder $FolderKey
-                    if (-not (Test-Path $DestSubDir)) {
-                        Copy-Item -Path $Inf.Directory.FullName -Destination $DestSubDir -Recurse -Force -ErrorAction SilentlyContinue
+                    $SrcDir = [System.IO.Path]::GetFullPath($Inf.Directory.FullName).TrimEnd('\')
+                    if ($CopiedDirs.Contains($SrcDir)) { continue }
+                    [void]$CopiedDirs.Add($SrcDir)
+
+                    $StagedDirIdx++
+                    $DestSubDir = Join-Path $BootDriverFolder ("drv_{0:D4}_{1}" -f $StagedDirIdx, $DriverClass)
+                    New-Item -ItemType Directory -Force -Path $DestSubDir | Out-Null
+
+                    if ($SrcDir.Equals($NormDriverRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        Get-ChildItem -LiteralPath $SrcDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+                            Copy-Item -LiteralPath $_.FullName -Destination $DestSubDir -Force -ErrorAction SilentlyContinue
+                        }
+                    } else {
+                        # Use LiteralPath so folders containing square brackets are copied safely
+                        Get-ChildItem -LiteralPath $SrcDir -ErrorAction SilentlyContinue | ForEach-Object {
+                            Copy-Item -LiteralPath $_.FullName -Destination $DestSubDir -Recurse -Force -ErrorAction SilentlyContinue
+                        }
                     }
                 }
             }
         }
-        Write-StepOk "Boot-critical drivers staged."
+        Write-StepOk "Boot-critical drivers staged ($StagedDirIdx unique package folder(s))."
     }
 }
 
 # ==============================================================================
-# [02/15] Mounting ISO & Selecting SKUs
+# [02/15] Mounting Source ISO & Selecting Edition
 # ==============================================================================
 Write-Phase 2 "Extracting source ISO & selecting Windows edition"
 
 $IsoImage    = Mount-DiskImage -ImagePath $IsoPath -PassThru -ErrorAction Stop
-$DriveLetter = ($IsoImage | Get-Volume).DriveLetter
+$DriveLetter = $null
+for ($attempt = 0; $attempt -lt 6; $attempt++) {
+    $vol = $IsoImage | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1
+    if ($vol -and $vol.DriveLetter) {
+        $DriveLetter = $vol.DriveLetter
+        break
+    }
+    Start-Sleep -Milliseconds 500
+}
 if (-not $DriveLetter) {
     Dismount-DiskImage -ImagePath $IsoPath -ErrorAction SilentlyContinue | Out-Null
     Write-StepErr "Failed to resolve drive letter from mounted ISO."
@@ -812,41 +1497,64 @@ if ($RoboCode -ge 8) {
 }
 Write-StepOk "Source ISO extracted."
 
-$InstallSystem = if (Test-Path "$ExtractDir\sources\install.esd") { "esd" } else { "wim" }
-Set-ItemProperty -Path "$ExtractDir\sources\install.$InstallSystem" -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
-Set-ItemProperty -Path "$ExtractDir\sources\boot.wim" -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+$InstallSystem = if (Test-Path -LiteralPath "$ExtractDir\sources\install.esd") { "esd" } else { "wim" }
+$InstallPath   = "$ExtractDir\sources\install.$InstallSystem"
+if (-not (Test-Path -LiteralPath $InstallPath)) {
+    Write-StepErr "Neither install.wim nor install.esd found in extracted ISO."
+    Exit 1
+}
+Set-ItemProperty -LiteralPath $InstallPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+Set-ItemProperty -LiteralPath "$ExtractDir\sources\boot.wim" -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+
+$AvailableImages = @(Get-WindowsImage -ImagePath $InstallPath -ErrorAction SilentlyContinue)
+$ValidIndexes    = @($AvailableImages | ForEach-Object { [string]$_.ImageIndex })
 
 Write-Host ""
-dism.exe /Get-WimInfo /WimFile:"$ExtractDir\sources\install.$InstallSystem"
+& $DismExe /Get-WimInfo /WimFile:"$InstallPath"
 Write-Host ""
-$WimIndex = Read-Input "Enter edition index to build (e.g. 1 or 6)" "1"
+
+$DefaultIdx = if ($script:IsAutoRun) { $WimIndex } elseif ($ValidIndexes.Count -gt 0) { $ValidIndexes[0] } else { "1" }
+$WimIndex   = ""
+while ($true) {
+    $WimIndex = Read-Input "Enter edition index to build" $DefaultIdx
+    if ($WimIndex -match '^\d+$' -and ($ValidIndexes.Count -eq 0 -or ($ValidIndexes -contains $WimIndex))) { break }
+    if ($script:IsAutoRun) {
+        $fallbackIdx = if ($ValidIndexes.Count -gt 0) { $ValidIndexes[0] } else { "1" }
+        Write-StepWarn "Requested CLI index '$WimIndex' not found in image - falling back to index '$fallbackIdx'."
+        $WimIndex = $fallbackIdx
+        break
+    }
+    $validMsg = if ($ValidIndexes.Count -gt 0) { "Valid indexes: $($ValidIndexes -join ', ')" } else { "Please enter a positive integer." }
+    Write-StepWarn "Invalid index '$WimIndex'. $validMsg"
+}
 
 if ($InstallSystem -eq "esd") {
     Write-StepSub "Converting install.esd (Index $WimIndex) to writable install.wim..."
     $TempWim = "$ExtractDir\sources\install.wim"
-    dism.exe /Export-Image /SourceImageFile:"$ExtractDir\sources\install.esd" /SourceIndex:$WimIndex /DestinationImageFile:"$TempWim" /Compress:fast
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path $TempWim)) {
+    & $DismExe /Export-Image /SourceImageFile:"$ExtractDir\sources\install.esd" /SourceIndex:$WimIndex /DestinationImageFile:"$TempWim" /Compress:fast
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $TempWim)) {
         Write-StepErr "Failed to convert install.esd to install.wim (Exit code: $LASTEXITCODE)."
         Exit 1
     }
-    Remove-Item -Path "$ExtractDir\sources\install.esd" -Force
+    Remove-Item -LiteralPath "$ExtractDir\sources\install.esd" -Force
     $InstallSystem = "wim"
     $WimIndex      = "1"
     Write-StepOk "Converted to install.wim."
 }
 
 # ==============================================================================
-# [03/15] Mounting install.wim, OS/LTSC Detection
+# [03/15] Mounting install.wim & Detecting Windows Version (Clean Base State)
 # ==============================================================================
-Write-Phase 3 "Mounting install.wim (Index $WimIndex) & integrating payloads"
+Write-Phase 3 "Mounting install.wim (Index $WimIndex) & inspecting image"
 
-dism.exe /Mount-Image /ImageFile:"$ExtractDir\sources\install.wim" /Index:$WimIndex /MountDir:"$MountDir" /Optimize
+# Full hydration mount (no /Optimize) prevents random sparse-mount pauses on some Insider builds
+& $DismExe /Mount-Image /ImageFile:"$ExtractDir\sources\install.wim" /Index:$WimIndex /MountDir:"$MountDir"
 if ($LASTEXITCODE -ne 0) {
     Write-StepErr "Failed to mount install.wim (Exit code: $LASTEXITCODE)."
     Exit 1
 }
 
-# Detect OS Family (Windows 10/11), Edition (Pro/LTSC/IoT LTSC), Build, UBR & Version (incl. ReleaseId for LTSC 2019)
+# Read Windows family, edition, build, UBR, and release tag (supports LTSC 2019 ReleaseId fallback)
 $CurBuild = 0; $CurUBR = 0; $CurDisp = ""; $CurEdition = ""
 Ensure-HiveUnloaded "zSOFTWARE"
 try {
@@ -861,74 +1569,39 @@ try {
     Ensure-HiveUnloaded "zSOFTWARE"
 }
 
-$IsWin11     = ($CurBuild -ge 22000)
+$IsWindows11 = ($CurBuild -ge 22000)
 $IsLTSC      = ($CurEdition -like "*EnterpriseS*")
-$OsFamily    = if ($IsWin11) { "Windows 11" } else { "Windows 10" }
+$OsFamily    = if ($IsWindows11) { "Windows 11" } else { "Windows 10" }
 $EditionDesc = if ([string]::IsNullOrWhiteSpace($CurEdition)) { $OsFamily } else { "$OsFamily $CurEdition" }
 $OsVersionId = "$EditionDesc $CurDisp (Build $CurBuild.$CurUBR)"
 Write-StepOk "Image mounted: $OsVersionId"
 
-$NetFx3Succeeded = $false
-if ($UseNetFx3) {
-    $SxsDir    = "$ExtractDir\sources\sxs"
-    $NetFx3Cab = Get-ChildItem -Path $SxsDir -Filter "*netfx3*.cab" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($NetFx3Cab) {
-        $NetFx3State = (Get-WindowsOptionalFeature -Path $MountDir -FeatureName "NetFx3" -ErrorAction SilentlyContinue).State
-        if ($NetFx3State -eq "Enabled") {
-            Write-StepInfo ".NET Framework 3.5 is already enabled."
-            $NetFx3Succeeded = $true
-        } else {
-            Write-StepSub "Integrating .NET Framework 3.5 from SxS..."
-            dism.exe /Image:"$MountDir" /Enable-Feature /FeatureName:NetFx3 /All /LimitAccess /Source:"$SxsDir" /Quiet /NoRestart
-            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) {
-                Write-StepOk ".NET Framework 3.5 integrated."
-                $NetFx3Succeeded = $true
-            } else {
-                Write-StepWarn ".NET 3.5 integration exited with code $LASTEXITCODE."
-            }
+# Warn when host DISM is older than an Insider target image
+$ActiveDismBuild = (Get-FileVersionObj $DismExe).Build
+if ($CurBuild -gt 0 -and $ActiveDismBuild -gt 0 -and $CurBuild -gt ($ActiveDismBuild + 50)) {
+    Write-StepWarn "Target build ($CurBuild) is newer than host DISM ($ActiveDismBuild) - Insider servicing steps may pause briefly while resolving newer manifests."
+}
+
+# Guard against injecting cross-generation host drivers
+if ($UseDriverInjection -and $AutoScanDrivers -and $CurBuild -gt 0) {
+    $HostIsWindows11 = ($HostBuild -ge 22000)
+    if ($HostIsWindows11 -ne $IsWindows11) {
+        $HostName = if ($HostIsWindows11) { "Windows 11" } else { "Windows 10" }
+        Write-StepWarn "Host OS ($HostName, Build $HostBuild) differs from target ISO ($OsFamily, Build $CurBuild)."
+        Write-StepWarn "Injecting cross-generation drivers can cause INACCESSIBLE_BOOT_DEVICE blue screens."
+        if ((Read-Input "Continue injecting host drivers anyway? [Y/N]" "N").ToUpperInvariant() -ne "Y") {
+            $UseDriverInjection = $false
+            Write-StepInfo "Auto-exported driver injection disabled for safety."
         }
-    } else {
-        Write-StepWarn "NetFx3 .cab not found in '$SxsDir' - skipping."
     }
 }
 
-$UpdatesApplied = $false
-if ($UseAutoUpdate) {
-    $WorkspaceParent = Split-Path ($Workspace.TrimEnd('\')) -Parent
-    if ([string]::IsNullOrWhiteSpace($WorkspaceParent)) { $WorkspaceParent = $Workspace }
-    $UpdateCacheDir = Join-Path $WorkspaceParent "NautilusUpdatesCache"
-
-    if ($CurBuild -gt 0) {
-        $UpdatesApplied = [bool](Invoke-AutoWindowsUpdate -MountPath $MountDir `
-            -Build $CurBuild -UBR $CurUBR -DisplayVersion $CurDisp `
-            -IsLTSC $IsLTSC -IncludePreview $IncludePreview -AllowWin10ESU $AllowWin10ESU `
-            -CacheDir $UpdateCacheDir)
-
-        # Refresh Build/UBR for final build report if update succeeded
-        if ($UpdatesApplied) {
-            Ensure-HiveUnloaded "zSOFTWARE"
-            try {
-                reg load HKLM\zSOFTWARE "$MountDir\Windows\System32\config\SOFTWARE" 2>$null | Out-Null
-                $NewProp = Get-ItemProperty -Path "HKLM:\zSOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
-                if ($null -ne $NewProp.UBR)  { $CurUBR  = [int]$NewProp.UBR }
-                if ($NewProp.DisplayVersion) { $CurDisp = [string]$NewProp.DisplayVersion }
-            } finally {
-                Ensure-HiveUnloaded "zSOFTWARE"
-            }
-            $OsVersionId = "$EditionDesc $CurDisp (Build $CurBuild.$CurUBR)"
-            Write-StepOk "Updated OS version: $OsVersionId"
-        }
-    } else {
-        Write-StepWarn "Could not read OS build from mounted hive - skipping updates."
-    }
-}
-
-Write-StepInfo "Saving pre-debloat inventory..."
-$InstalledCapabilities = @(Get-WindowsCapability -Path $MountDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Installed" })
-$InstalledFeatures     = @(Get-WindowsOptionalFeature -Path $MountDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Enabled" })
-$PackageScan           = dism.exe /Image:"$MountDir" /Get-Packages /English
+Write-StepInfo "Saving pre-debloat inventory (clean base state before .NET 3.5 and LCU)..."
+$InstalledCapabilities = @(Get-WindowsCapability -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Installed" })
+$InstalledFeatures     = @(Get-WindowsOptionalFeature -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Enabled" })
+$PackageScan           = & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Get-Packages /English
 $PkgNames              = @($PackageScan | Select-String "Package Identity : " | ForEach-Object { $_.Line.Replace("Package Identity : ", "").Trim() })
-$AppxScan              = @(Get-AppxProvisionedPackage -Path $MountDir -ErrorAction SilentlyContinue)
+$AppxScan              = @(Get-AppxProvisionedPackage -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue)
 
 if ($InstalledCapabilities.Count -gt 0) { $InstalledCapabilities.Name | Out-File (Join-Path $Workspace "capabilities-before.txt") -Encoding UTF8 }
 if ($InstalledFeatures.Count -gt 0)     { $InstalledFeatures.FeatureName | Out-File (Join-Path $Workspace "features-before.txt") -Encoding UTF8 }
@@ -966,14 +1639,12 @@ Write-StepInfo "Inventory: $($AppxScan.Count) AppX $script:cDot $($InstalledFeat
 # ==============================================================================
 # [04/15] Removing Provisioned UWP/AppX Packages
 # ==============================================================================
-Write-Phase 4 "Debloating provisioned UWP/AppX apps"
+Write-Phase 4 "Debloating provisioned UWP/AppX apps (keeps StorePurchaseApp)"
 
 $KeepApps = @(
     "Microsoft.DesktopAppInstaller",
     "Microsoft.NET.Native",
     "SecHealthUI",
-    "Microsoft.WindowsStore",
-    "Microsoft.Services.Store.Engagement",
     "Microsoft.StorePurchaseApp",
     "Microsoft.UI.Xaml",
     "Microsoft.VCLibs",
@@ -999,8 +1670,12 @@ foreach ($App in $AppxScan) {
     }
     if (-not $IsKept) {
         Write-StepInfo "Removing $($App.DisplayName)"
-        Remove-AppxProvisionedPackage -Path $MountDir -PackageName $App.PackageName -ErrorAction SilentlyContinue | Out-Null
-        $RemovedAppxCount++
+        try {
+            Remove-AppxProvisionedPackage -Path $MountDir -PackageName $App.PackageName -ScratchDirectory $ScratchDir -ErrorAction Stop | Out-Null
+            $RemovedAppxCount++
+        } catch {
+            Write-StepWarn "Skipped AppX $($App.DisplayName): $($_.Exception.Message)"
+        }
     } else {
         Write-StepOk "Keeping  $($App.DisplayName)"
     }
@@ -1008,7 +1683,7 @@ foreach ($App in $AppxScan) {
 Write-StepOk "Removed $RemovedAppxCount provisioned AppX packages."
 
 # ==============================================================================
-# [05/15] Removing Optional Features/Capabilities (FOD)
+# [05/15] Removing Optional Features & Capabilities (FOD) Before ResetBase
 # ==============================================================================
 Write-Phase 5 "Removing Optional Features & Capabilities (FOD)"
 
@@ -1022,23 +1697,42 @@ $OptionalFeatures = @(
     "SMB1Protocol",
     "SMB1Protocol-Client",
     "SMB1Protocol-Server",
+    "SMB1Protocol-Deprecation",
+    "SmbDirect",
     "WCF-Services45",
     "WCF-TCP-PortSharing45",
-    "SmbDirect",
-    "SMB1Protocol-Deprecation",
     "MicrosoftWindowsPowerShellV2",
     "MicrosoftWindowsPowerShellV2Root",
-    "MSRDC-Infrastructure"
+    "MSRDC-Infrastructure",
+    "WindowsMediaPlayer",
+    "MediaPlayback",
+    "IIS-WebServerRole",
+    "IIS-WebServer",
+    "MSMQ-Container",
+    "MSMQ-Server",
+    "TFTP",
+    "TelnetClient",
+    "SimpleTCP",
+    "ServicesForNFS-ClientOnly",
+    "DataCenterBridging",
+    "DirectoryServices-ADAM-Client",
+    "Windows-Defender-ApplicationGuard"
 )
 
-$AvailableFeatures = Get-WindowsOptionalFeature -Path $MountDir -ErrorAction SilentlyContinue |
-    Where-Object { $_.State -ne "DisabledWithPayloadRemoved" }
+$AvailableFeatures = @(Get-WindowsOptionalFeature -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue |
+    Where-Object { $_.State -ne "DisabledWithPayloadRemoved" })
+$AvailFeatSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($f in $AvailableFeatures) { [void]$AvailFeatSet.Add($f.FeatureName) }
 
-if ($AvailableFeatures) {
-    foreach ($FeatName in $OptionalFeatures) {
-        if ($AvailableFeatures.FeatureName -contains $FeatName) {
-            Write-StepInfo "Removing feature: $FeatName"
-            Disable-WindowsOptionalFeature -Path $MountDir -FeatureName $FeatName -Remove -NoRestart -ErrorAction SilentlyContinue | Out-Null
+$PurgedFeatCount = 0
+foreach ($FeatName in $OptionalFeatures) {
+    if ($AvailFeatSet.Contains($FeatName)) {
+        Write-StepInfo "Removing feature payload: $FeatName"
+        try {
+            Disable-WindowsOptionalFeature -Path $MountDir -FeatureName $FeatName -Remove -NoRestart -ScratchDirectory $ScratchDir -ErrorAction Stop | Out-Null
+            $PurgedFeatCount++
+        } catch {
+            Write-StepWarn "Skipped permanent/protected feature: $FeatName"
         }
     }
 }
@@ -1046,8 +1740,11 @@ if ($AvailableFeatures) {
 $CapabilityPatterns = @(
     "App.StepsRecorder*",
     "App.Support.QuickAssist*",
+    "App.WirelessDisplay.Connect*",
     "Browser.InternetExplorer*",
+    "Hello.Face*",
     "MathRecognizer*",
+    "Media.WindowsMediaPlayer*",
     "Microsoft.Wallpapers.Extended*",
     "Microsoft.Windows.PowerShell.ISE*",
     "Microsoft.Windows.WordPad*",
@@ -1063,58 +1760,62 @@ $CapabilityPatterns = @(
     "VBSCRIPT*"
 )
 
-$CurrentCapabilities = Get-WindowsCapability -Path $MountDir -ErrorAction SilentlyContinue |
+$CurrentCapabilities = Get-WindowsCapability -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue |
     Where-Object { $_.State -eq "Installed" -and $_.Name -notlike "*Language.Basic*" }
 
+$PurgedCapCount = 0
 foreach ($Cap in $CurrentCapabilities) {
     foreach ($Pat in $CapabilityPatterns) {
         if ($Cap.Name -like $Pat) {
             Write-StepInfo "Removing capability: $($Cap.Name)"
-            Remove-WindowsCapability -Path $MountDir -Name $Cap.Name -ErrorAction SilentlyContinue | Out-Null
+            try {
+                Remove-WindowsCapability -Path $MountDir -Name $Cap.Name -ScratchDirectory $ScratchDir -ErrorAction Stop | Out-Null
+                $PurgedCapCount++
+            } catch {
+                Write-StepWarn "Skipped permanent capability: $($Cap.Name)"
+            }
             break
         }
     }
 }
-Write-StepOk "Optional Features & FOD cleanup finished."
+Write-StepOk "Optional Features ($PurgedFeatCount) & FOD ($PurgedCapCount) cleanup finished."
 
 # ==============================================================================
-# [06/15] Component Store Cleanup & ResetBase ("BEFORE" CBS Unlock & Manual deletes)
+# [06/15] Component Store Cleanup & ResetBase
 # ==============================================================================
 Write-Phase 6 "Running Component Store cleanup (ResetBase)"
 
 if ($CurBuild -ge 18362) {
     Write-StepInfo "Disabling Reserved Storage..."
-    dism.exe /Image:"$MountDir" /Set-ReservedStorageState /State:Disabled /Quiet | Out-Null
+    & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Set-ReservedStorageState /State:Disabled /Quiet | Out-Null
 }
 
-if (-not $UpdatesApplied) {
-    Write-StepSub "Executing DISM /StartComponentCleanup /ResetBase (clean WinSxS state)..."
-    dism.exe /Image:"$MountDir" /Cleanup-Image /StartComponentCleanup /ResetBase
-    if ($LASTEXITCODE -eq 0) {
-        Write-StepOk "Component Store compacted with ResetBase."
-    } else {
-        Write-StepWarn "ResetBase returned code $LASTEXITCODE (likely Checkpoint LCU in base ISO) - falling back to standard cleanup..."
-        dism.exe /Image:"$MountDir" /Cleanup-Image /StartComponentCleanup
-        if ($LASTEXITCODE -eq 0) {
-            Write-StepOk "Standard Component Cleanup succeeded."
-        } else {
-            Write-StepWarn "Component Cleanup exited with code $LASTEXITCODE. Image remains intact."
-        }
-    }
+$CleanupLog = Join-Path $Workspace "dism-cleanup.log"
+Write-StepSub "Executing DISM /StartComponentCleanup /ResetBase (clean WinSxS state)..."
+& $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Cleanup-Image /StartComponentCleanup /ResetBase /LogPath:"$CleanupLog"
+if ($LASTEXITCODE -eq 0) {
+    Write-StepOk "Component Store compacted with ResetBase."
 } else {
-    Write-StepInfo "Skipping ResetBase because pending Windows Updates were integrated."
+    Write-StepInfo "ResetBase skipped by CBS (Code $LASTEXITCODE - checkpoint or pending state) - running standard cleanup..."
+    & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Cleanup-Image /StartComponentCleanup /LogPath:"$CleanupLog"
+    if ($LASTEXITCODE -eq 0) {
+        Write-StepOk "Standard Component Cleanup succeeded."
+    } else {
+        Write-StepWarn "Component Cleanup exited with code $LASTEXITCODE (see $CleanupLog). Image remains intact."
+    }
 }
 
 # ==============================================================================
-# [07/15] Unlocking & Removing Hidden CBS Packages (Windows 10/11 & LTSC)
+# [07/15] Unlocking & Removing Hidden CBS Packages
 # ==============================================================================
 Write-Phase 7 "Unlocking & removing hidden CBS packages"
 
 $CbsTargetPatterns = @(
-    # Core bloat (Windows 10 & 11 as well)
+    # Core bloat (Windows 10 & Windows 11)
     "*OneDrive-Setup*",
     "*Internet-Browser-Package*",
     "*Windows-Browser-Package*",
+    "*Edge-WebView-FOD*",
     "*NewTabPageHost*",
     "*InternetExplorer*",
     "*QuickAssist*",
@@ -1145,7 +1846,6 @@ $CbsTargetPatterns = @(
     "*OpenSSH-Server*",
     "*Customer-Experience-Improvement*",
     "*MicrosoftEdgeDevToolsClient*",
-    "*SenseClient*",
     "*ScreenSavers-3D*",
     "*WinSATMediaFiles*",
     "*MultiPoint*",
@@ -1153,7 +1853,7 @@ $CbsTargetPatterns = @(
     "*Client-AssignedAccess*",
     "*Windows-PAW*",
 
-    # "Deep" clean (Pro / Enterprise / LTSC leftovers & legacy components) for sure
+    # Deep clean 
     "*Holographic-Desktop*",
     "*ApplicationGuard*",
     "*Windows-HVSI*",
@@ -1187,55 +1887,186 @@ $CbsTargetPatterns = @(
     "*Server-Help-Package*"
 )
 
-Write-StepSub "Unlocking CBS visibility & ownership for active target packages..."
-Unlock-OfflineCbsPackages -MountPath $MountDir -TargetPatterns $CbsTargetPatterns
+Write-StepSub "Unlocking CBS visibility & ownership for Installed target packages..."
+$CbsBackupMap = Unlock-OfflineCbsPackages -MountPath $MountDir -TargetPatterns $CbsTargetPatterns
 
-$UnlockedPackages = Get-WindowsPackage -Path $MountDir -ErrorAction SilentlyContinue |
-    Where-Object {
-        $_.PackageState -in @("Installed", "Staged") -and
-        $_.PackageName -notlike "Package_for_RollupFix*" -and
-        $_.PackageName -notlike "Package_for_ServicingStack*" -and
-        $_.PackageName -notlike "Package_for_DotNetRollup*" -and
-        $_.PackageName -notlike "Package_for_KB*" -and
-        $_.PackageName -notlike "Package_*_for_KB*" -and
-        $_.PackageName -notlike "*Enablement*" -and
-        $_.PackageName -notlike "*Product-Data*EKB*" -and
-        $_.PackageName -notlike "*UpdateTargeting*EKB*"
-    }
+$ProtectedCbs  = Get-ProtectedCbsPatterns
+$TargetPkgList = New-Object System.Collections.Generic.List[string]
 
-$CbsRemoved = 0
+# Only target Installed packages
+$UnlockedPackages = Get-WindowsPackage -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue |
+    Where-Object { $_.PackageState -eq "Installed" }
+
 foreach ($Pkg in $UnlockedPackages) {
+    $isProt = $false
+    foreach ($p in $ProtectedCbs) {
+        if ($Pkg.PackageName -like $p) { $isProt = $true; break }
+    }
+    if ($isProt) { continue }
+
     foreach ($Pattern in $CbsTargetPatterns) {
         if ($Pkg.PackageName -like $Pattern) {
-            Write-StepInfo "Removing $($Pkg.PackageName)"
-            dism.exe /Image:"$MountDir" /Remove-Package /PackageName:"$($Pkg.PackageName)" /Quiet /NoRestart | Out-Null
-            $CbsRemoved++
+            $TargetPkgList.Add($Pkg.PackageName)
             break
         }
     }
 }
 
-dism.exe /Image:"$MountDir" /Remove-Edge /Quiet /NoRestart 2>$null | Out-Null
+$CbsRemoved    = 0
+$RemovedCbsSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$FailedCodes   = New-Object System.Collections.Generic.HashSet[int]
+$BatchSize     = 10
 
+for ($i = 0; $i -lt $TargetPkgList.Count; $i += $BatchSize) {
+    $end   = [Math]::Min($i + $BatchSize - 1, $TargetPkgList.Count - 1)
+    $chunk = @($TargetPkgList[$i..$end])
+
+    $dismArgs = @("/Image:$MountDir", "/ScratchDir:$ScratchDir", "/Remove-Package")
+    foreach ($pkgName in $chunk) {
+        $dismArgs += "/PackageName:$pkgName"
+    }
+    $dismArgs += @("/Quiet", "/NoRestart")
+
+    Write-StepInfo "Removing CBS batch ($([int]($i / $BatchSize) + 1)): $($chunk.Count) package(s)..."
+    & $DismExe @dismArgs | Out-Null
+
+    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) {
+        foreach ($pkgName in $chunk) { [void]$RemovedCbsSet.Add($pkgName) }
+        $CbsRemoved += $chunk.Count
+    } else {
+        Write-StepInfo "Batch encountered protected/permanent package (Code $LASTEXITCODE) - retrying individually..."
+        foreach ($pkgName in $chunk) {
+            & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Remove-Package /PackageName:"$pkgName" /Quiet /NoRestart | Out-Null
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) {
+                Write-StepInfo "  Removed $pkgName"
+                [void]$RemovedCbsSet.Add($pkgName)
+                $CbsRemoved++
+            } else {
+                [void]$FailedCodes.Add($LASTEXITCODE)
+            }
+        }
+    }
+}
+
+# Roll back metadata for every unlocked package that was not actually removed
+$UnremovedCbs = @($CbsBackupMap.Keys | Where-Object { -not $RemovedCbsSet.Contains($_) })
+if ($UnremovedCbs.Count -gt 0) {
+    $codeNote = if ($FailedCodes.Count -gt 0) { " (Codes: $(($FailedCodes | Sort-Object) -join ', '))" } else { "" }
+    Write-StepInfo "Restoring CBS metadata for $($UnremovedCbs.Count) permanent/unremoved package(s)$codeNote..."
+    Restore-FailedCbsUnlocks -MountPath $MountDir -BackupMap $CbsBackupMap -FailedPackages $UnremovedCbs
+}
+
+# Clean orphaned Default App Associations via XML DOM
 Write-StepInfo "Cleaning orphaned Default App Associations..."
 $AssocFile = Join-Path $Workspace "appassoc.xml"
-dism.exe /Image:"$MountDir" /Export-DefaultAppAssociations:"$AssocFile" | Out-Null
-if (Test-Path $AssocFile) {
-    $CleanAssoc = Get-Content -Path $AssocFile | Where-Object { $_ -notmatch 'MicrosoftEdge|Zune|Bing|Xbox' }
-    $CleanAssoc | Set-Content -Path $AssocFile -Encoding UTF8 -Force
-    dism.exe /Image:"$MountDir" /Import-DefaultAppAssociations:"$AssocFile" | Out-Null
+& $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Export-DefaultAppAssociations:"$AssocFile" | Out-Null
+if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $AssocFile)) {
+    try {
+        [xml]$XmlDoc = Get-Content -LiteralPath $AssocFile -Raw -Encoding UTF8
+        $RemovedNodes = 0
+        if ($XmlDoc.DefaultAssociations -and $XmlDoc.DefaultAssociations.Association) {
+            $Nodes = @($XmlDoc.DefaultAssociations.Association)
+            foreach ($Node in $Nodes) {
+                $progId  = [string]$Node.ProgId
+                $appName = [string]$Node.ApplicationName
+                if (($progId -match 'MicrosoftEdge|Zune|Bing|Xbox') -or ($appName -match 'MicrosoftEdge|Zune|Bing|Xbox')) {
+                    [void]$Node.ParentNode.RemoveChild($Node)
+                    $RemovedNodes++
+                }
+            }
+        }
+        $XmlSettings = New-Object System.Xml.XmlWriterSettings
+        $XmlSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+        $XmlSettings.Indent   = $true
+        $Writer = [System.Xml.XmlWriter]::Create($AssocFile, $XmlSettings)
+        try {
+            $XmlDoc.Save($Writer)
+        } finally {
+            $Writer.Close()
+        }
+        & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Import-DefaultAppAssociations:"$AssocFile" | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-StepOk "Cleaned $RemovedNodes orphaned default app association(s)."
+        } else {
+            Write-StepWarn "DISM /Import-DefaultAppAssociations exited with code $LASTEXITCODE."
+        }
+    } catch {
+        Write-StepWarn "Failed to sanitize appassoc.xml: $($_.Exception.Message)"
+    }
+} else {
+    Write-StepInfo "No custom default app associations present (Code $LASTEXITCODE) - skipped."
 }
-Write-StepOk "Processed $CbsRemoved CBS packages."
+
+# Capture accurate post-debloat inventory right here
+$AfterCapabilities = @(Get-WindowsCapability -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Installed" })
+$AfterFeatures     = @(Get-WindowsOptionalFeature -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Enabled" })
+$AfterPkgScan      = & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Get-Packages /English
+$AfterPkgNames     = @($AfterPkgScan | Select-String "Package Identity : " | ForEach-Object { $_.Line.Replace("Package Identity : ", "").Trim() })
+$AfterAppx         = @(Get-AppxProvisionedPackage -Path $MountDir -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue)
+Write-StepOk "Removed $CbsRemoved CBS package(s) cleanly."
+Write-StepInfo "Post-debloat: $($AfterAppx.Count) AppX $script:cDot $($AfterFeatures.Count) Features $script:cDot $($AfterCapabilities.Count) FOD $script:cDot $($AfterPkgNames.Count) CBS"
 
 # ==============================================================================
-# [08/15] Removing Edge, OneDrive, Dead SystemApps
+# [08/15] .NET 3.5, Auto-LCU, Purging Edge/EdgeCore/WebView2, OneDrive & SystemApps
 # ==============================================================================
-Write-Phase 8 "Removing Edge/OneDrive, dead SystemApps & unlocking DMA policy"
+Write-Phase 8 "Integrating .NET 3.5/Updates (if enabled), purging Edge/WebView2/OneDrive & unlocking DMA"
 
+$NetFx3Succeeded = $false
+if ($UseNetFx3) {
+    $SxsDir    = "$ExtractDir\sources\sxs"
+    $NetFx3Cab = Get-ChildItem -LiteralPath $SxsDir -Filter "*netfx3*.cab" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($NetFx3Cab) {
+        $NetFx3State = (Get-WindowsOptionalFeature -Path $MountDir -FeatureName "NetFx3" -ScratchDirectory $ScratchDir -ErrorAction SilentlyContinue).State
+        if ($NetFx3State -eq "Enabled") {
+            Write-StepInfo ".NET Framework 3.5 is already enabled."
+            $NetFx3Succeeded = $true
+        } else {
+            Write-StepSub "Integrating .NET Framework 3.5 from SxS..."
+            & $DismExe /Image:"$MountDir" /ScratchDir:"$ScratchDir" /Enable-Feature /FeatureName:NetFx3 /All /LimitAccess /Source:"$SxsDir" /Quiet /NoRestart
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) {
+                Write-StepOk ".NET Framework 3.5 integrated."
+                $NetFx3Succeeded = $true
+            } else {
+                Write-StepWarn ".NET 3.5 integration exited with code $LASTEXITCODE."
+            }
+        }
+    } else {
+        Write-StepWarn "NetFx3 .cab not found in '$SxsDir' - skipping."
+    }
+}
+
+$UpdatesApplied = $false
+if ($UseAutoUpdate) {
+    if ($CurBuild -gt 0) {
+        $UpdatesApplied = [bool](Invoke-AutoWindowsUpdate -MountPath $MountDir `
+            -Build $CurBuild -UBR $CurUBR -DisplayVersion $CurDisp `
+            -IsLTSC $IsLTSC -IncludePreview $IncludePreview -AllowWindows10ESU $AllowWindows10ESU `
+            -CacheDir $UpdateCacheDir -ScratchDir $ScratchDir -DismExe $DismExe)
+
+        if ($UpdatesApplied) {
+            Ensure-HiveUnloaded "zSOFTWARE"
+            try {
+                reg load HKLM\zSOFTWARE "$MountDir\Windows\System32\config\SOFTWARE" 2>$null | Out-Null
+                $NewProp = Get-ItemProperty -Path "HKLM:\zSOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+                if ($null -ne $NewProp.UBR)  { $CurUBR  = [int]$NewProp.UBR }
+                if ($NewProp.DisplayVersion) { $CurDisp = [string]$NewProp.DisplayVersion }
+            } finally {
+                Ensure-HiveUnloaded "zSOFTWARE"
+            }
+            $OsVersionId = "$EditionDesc $CurDisp (Build $CurBuild.$CurUBR)"
+            Write-StepOk "Updated OS version: $OsVersionId"
+        }
+    } else {
+        Write-StepWarn "Could not read OS build from mounted hive - skipping updates."
+    }
+}
+
+# Full Edge, EdgeCore, WebView2, and OneDrive
 $ManualDeletePaths = @(
     "$MountDir\Program Files (x86)\Microsoft\Edge",
     "$MountDir\Program Files (x86)\Microsoft\EdgeUpdate",
     "$MountDir\Program Files (x86)\Microsoft\EdgeCore",
+    "$MountDir\Program Files (x86)\Microsoft\EdgeWebView",
     "$MountDir\Windows\System32\Microsoft-Edge-Webview",
     "$MountDir\Windows\System32\OneDriveSetup.exe",
     "$MountDir\Windows\SysWOW64\OneDriveSetup.exe"
@@ -1260,9 +2091,9 @@ $SystemAppPatterns = @(
     "Microsoft.ECApp_*"
 )
 $SysAppsRoot = "$MountDir\Windows\SystemApps"
-if (Test-Path $SysAppsRoot) {
+if (Test-Path -LiteralPath $SysAppsRoot) {
     foreach ($Pat in $SystemAppPatterns) {
-        Get-ChildItem -Path $SysAppsRoot -Directory -Filter $Pat -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-ChildItem -LiteralPath $SysAppsRoot -Directory -Filter $Pat -ErrorAction SilentlyContinue | ForEach-Object {
             if (Remove-PathForce $_.FullName) {
                 Write-StepInfo "Removed SystemApp: $($_.Name)"
             }
@@ -1271,32 +2102,39 @@ if (Test-Path $SysAppsRoot) {
 }
 
 $DmaPolicyJson = "$MountDir\Windows\System32\IntegratedServicesRegionPolicySet.json"
-if (Test-Path $DmaPolicyJson) {
+if (Test-Path -LiteralPath $DmaPolicyJson) {
     takeown.exe /F "$DmaPolicyJson" /A 2>$null | Out-Null
     icacls.exe "$DmaPolicyJson" /grant "*S-1-5-32-544:(F)" /C /Q 2>$null | Out-Null
-    $JsonRaw = Get-Content -Path $DmaPolicyJson -Raw -Encoding UTF8
+    $JsonRaw = Get-Content -LiteralPath $DmaPolicyJson -Raw -Encoding UTF8
     $JsonRaw = $JsonRaw -replace '"defaultState"\s*:\s*"disabled"', '"defaultState": "enabled"'
     [System.IO.File]::WriteAllText($DmaPolicyJson, $JsonRaw, (New-Object System.Text.UTF8Encoding $false))
     Write-StepOk "DMA Region Policy unlocked."
 }
 
 # ==============================================================================
-# [09/15] Registry Hardening, IFEO Telemetry Block & Scheduled Task Cleanup
+# [09/15] Registry
 # ==============================================================================
 Write-Phase 9 "Applying registry tweaks, IFEO blocks & scheduled task cleanup"
 
-foreach ($h in @("zUSRCLASS", "zCOMPONENTS", "zDEFAULT", "zNTUSER", "zSOFTWARE", "zSYSTEM")) {
+foreach ($h in @("zUSRCLASS", "zDEFAULT", "zNTUSER", "zSOFTWARE", "zSYSTEM")) {
     Ensure-HiveUnloaded $h
 }
 
 try {
-    reg load HKLM\zCOMPONENTS "$MountDir\Windows\System32\config\COMPONENTS" | Out-Null
-    reg load HKLM\zDEFAULT    "$MountDir\Windows\System32\config\default"    | Out-Null
-    reg load HKLM\zNTUSER     "$MountDir\Users\Default\ntuser.dat"           | Out-Null
-    reg load HKLM\zSOFTWARE   "$MountDir\Windows\System32\config\SOFTWARE"   | Out-Null
-    reg load HKLM\zSYSTEM     "$MountDir\Windows\System32\config\SYSTEM"     | Out-Null
+    $HiveMap = @(
+        @{ Name = "zDEFAULT";  Path = "$MountDir\Windows\System32\config\default" },
+        @{ Name = "zNTUSER";   Path = "$MountDir\Users\Default\ntuser.dat" },
+        @{ Name = "zSOFTWARE"; Path = "$MountDir\Windows\System32\config\SOFTWARE" },
+        @{ Name = "zSYSTEM";   Path = "$MountDir\Windows\System32\config\SYSTEM" }
+    )
+    foreach ($hv in $HiveMap) {
+        reg load "HKLM\$($hv.Name)" "$($hv.Path)" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-StepWarn "Failed to load offline hive $($hv.Name) ($($hv.Path))."
+        }
+    }
 
-    if ($UseHardwareBypass -and $IsWin11) {
+    if ($UseHardwareBypass -and $IsWindows11) {
         Set-RegistryValue 'HKLM\zDEFAULT\Control Panel\UnsupportedHardwareNotificationCache' 'SV1' 'REG_DWORD' '0'
         Set-RegistryValue 'HKLM\zDEFAULT\Control Panel\UnsupportedHardwareNotificationCache' 'SV2' 'REG_DWORD' '0'
         Set-RegistryValue 'HKLM\zNTUSER\Control Panel\UnsupportedHardwareNotificationCache'  'SV1' 'REG_DWORD' '0'
@@ -1329,7 +2167,7 @@ try {
     Remove-RegistryValue "$cdm\Subscriptions"
     Remove-RegistryValue "$cdm\SuggestedApps"
 
-    if ($IsWin11) {
+    if ($IsWindows11) {
         [Microsoft.Win32.Registry]::SetValue(
             'HKEY_LOCAL_MACHINE\zSOFTWARE\Microsoft\PolicyManager\current\device\Start',
             'ConfigureStartPins',
@@ -1338,7 +2176,7 @@ try {
         )
     }
 
-    # Local accounts, Reserved Storage, BitLocker
+    # Local accounts, Reserved Storage, and BitLocker
     Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\OOBE'           'BypassNRO'               'REG_DWORD' '1'
     Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager' 'ShippedWithReserves'     'REG_DWORD' '0'
     Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\BitLocker'                   'PreventDeviceEncryption' 'REG_DWORD' '1'
@@ -1347,17 +2185,21 @@ try {
     foreach ($svc in @(
         'SysMain', 'DiagTrack', 'TrkWks', 'MapsBroker', 'SDRSVC', 'wbengine', 'fhsvc',
         'wisvc', 'RemoteRegistry', 'PhoneSvc', 'RetailDemo', 'shpamsvc', 'dmwappushservice',
-        'BcastDVRUserService', 'GameBarPresenceWriter', 'UCPD'
+        'BcastDVRUserService', 'UCPD', 'Sense'
     )) {
-        Set-RegistryValue "HKLM\zSYSTEM\ControlSet001\Services\$svc" 'Start' 'REG_DWORD' '4'
+        $svcKey = "HKLM\zSYSTEM\ControlSet001\Services\$svc"
+        reg query "$svcKey" 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Set-RegistryValue "$svcKey" 'Start' 'REG_DWORD' '4'
+        }
     }
 
-    # IFEO silent block for telemetry runners (for "the" sfc/scannow)
-    foreach ($exe in @('CompatTelRunner.exe', 'DeviceCensus.exe', 'wermgr.exe')) {
-        Set-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$exe" 'Debugger' 'REG_SZ' '%SystemRoot%\System32\systray.exe'
+    # Silent IFEO redirection using systray.exe (exits cleanly with code 0 without unexpanded env-var lookups)
+    foreach ($exe in @('CompatTelRunner.exe', 'DeviceCensus.exe', 'wermgr.exe', 'GameBarPresenceWriter.exe')) {
+        Set-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$exe" 'Debugger' 'REG_SZ' 'systray.exe'
     }
 
-    # Taskbar, Chat, Widgets, Background Apps & QOL
+    # Taskbar, Chat, Widgets, Background Apps, and QOL
     Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Chat'                   'ChatIcon'                  'REG_DWORD' '3'
     Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarMn'                 'REG_DWORD' '0'
     Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarDa'                 'REG_DWORD' '0'
@@ -1365,7 +2207,7 @@ try {
     Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' 'GlobalUserDisabled' 'REG_DWORD' '1'
     Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\StickyKeys'                      'Flags'                     'REG_SZ'    '506'
 
-    # Windows 10 Taskbar cleanup (harmless on Win11)
+    # Windows 10 taskbar cleanup (harmless on Windows 11)
     Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Feeds'             'ShellFeedsTaskbarViewMode' 'REG_DWORD' '2'
     Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Search'            'SearchboxTaskbarMode'      'REG_DWORD' '1'
     Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ShowCortanaButton'         'REG_DWORD' '0'
@@ -1389,14 +2231,15 @@ try {
     Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Teams'                'DisableInstallation' 'REG_DWORD' '1'
     Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Mail' 'PreventRun'          'REG_DWORD' '1'
 
-    # Disable Folder Auto-Discovery
+    # Disable folder auto-discovery reliably via NTUSER Software\Classes (plus UsrClass.dat when present)
+    Set-RegistryValue 'HKLM\zNTUSER\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell' 'FolderType' 'REG_SZ' 'NotSpecified'
     $UsrClassPath = "$MountDir\Users\Default\AppData\Local\Microsoft\Windows\UsrClass.dat"
-    if (Test-Path $UsrClassPath) {
+    if (Test-Path -LiteralPath $UsrClassPath) {
         reg load HKLM\zUSRCLASS "$UsrClassPath" 2>$null | Out-Null
         Set-RegistryValue 'HKLM\zUSRCLASS\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell' 'FolderType' 'REG_SZ' 'NotSpecified'
     }
 
-    # Search, Bing, Copilot, Recall, Delivery Optimization, OneDrive, GameDVR, Edge leftovers, Hibernation
+    # Search, Bing, Copilot, Recall, Delivery Optimization, OneDrive, GameDVR, Edge leftovers, and Hibernation
     Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\SearchSettings' 'IsDynamicSearchBoxEnabled' 'REG_DWORD' '0'
     Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Search'       'ConnectedSearchUseWeb'     'REG_DWORD' '0'
     Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Search'       'DisableWebSearch'          'REG_DWORD' '1'
@@ -1417,11 +2260,12 @@ try {
     Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\GameDVR'            'AllowGameDVR'                  'REG_DWORD' '0'
     Remove-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge'
     Remove-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge Update'
+    Remove-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView'
     Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\EdgeUpdate'                          'DoNotUpdateToEdgeWithChromium' 'REG_DWORD' '1'
     Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power'                     'HibernateEnabledDefault'       'REG_DWORD' '0'
     Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power'                     'HibernateEnabled'              'REG_DWORD' '0'
 
-    # Expanded Telemetry, UCPD & Maintenance Scheduled Tasks
+    # Remove telemetry, UCPD, and background maintenance scheduled tasks
     $tasksPath = "$MountDir\Windows\System32\Tasks\Microsoft\Windows"
     $TasksToRemove = @(
         "Application Experience\Microsoft Compatibility Appraiser",
@@ -1446,28 +2290,95 @@ try {
 
     Write-StepOk "Offline registry tweaks, IFEO blocks & task cleanup applied."
 } finally {
-    foreach ($h in @("zUSRCLASS", "zCOMPONENTS", "zDEFAULT", "zNTUSER", "zSOFTWARE", "zSYSTEM")) {
+    foreach ($h in @("zUSRCLASS", "zDEFAULT", "zNTUSER", "zSOFTWARE", "zSYSTEM")) {
         Ensure-HiveUnloaded $h
     }
 }
 
 # ==============================================================================
-# [10/15] Driver Injection & Servicing/Cleanup
+# [10/15] Driver Injection, Safe Windows RE Compaction & Servicing Cleanup
 # ==============================================================================
-Write-Phase 10 "Injecting OS drivers & clearing servicing caches & logs"
+Write-Phase 10 "Injecting OS drivers, compacting Windows Recovery Environment & clearing caches"
 
 if ($UseDriverInjection) {
-    $InfCount = (Get-ChildItem -Path $DriverFolder -Recurse -Filter "*.inf" -File -ErrorAction SilentlyContinue | Measure-Object).Count
+    $InfCount = (Get-ChildItem -LiteralPath $DriverFolder -Recurse -Filter "*.inf" -File -ErrorAction SilentlyContinue | Measure-Object).Count
     if ($InfCount -gt 0) {
         Write-StepSub "Injecting $InfCount driver package(s) into offline OS..."
-        dism.exe /Image:"$MountDir" /Add-Driver /Driver:"$DriverFolder" /Recurse /ForceUnsigned | Out-Null
-        Write-StepOk "OS driver injection completed."
+        $drvArgs = @("/Image:$MountDir", "/ScratchDir:$ScratchDir", "/Add-Driver", "/Driver:$DriverFolder", "/Recurse")
+        if ($AllowUnsignedDrivers) { $drvArgs += "/ForceUnsigned" }
+        & $DismExe @drvArgs | Out-Null
+        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) {
+            Write-StepOk "OS driver injection completed cleanly."
+        } else {
+            Write-StepWarn "DISM /Add-Driver exited with code $LASTEXITCODE (some packages may have been skipped)."
+        }
     }
 } else {
     Write-StepInfo "Driver injection skipped."
 }
 
-if (-not $UpdatesApplied) {
+# Safe Windows Recovery Environment compaction
+$WindowsReCompacted = $false
+$WindowsReSavedMb   = 0
+if ($UseCompactWindowsRE) {
+    $WindowsRePath = "$MountDir\Windows\System32\Recovery\Winre.wim"
+    if (Test-Path -LiteralPath $WindowsRePath) {
+        Write-StepSub "Safely compacting Winre.wim (preserving recovery environment)..."
+        $WindowsReBeforeBytes = (Get-Item -LiteralPath $WindowsRePath -Force).Length
+        $WindowsReWork        = Join-Path $Workspace "WindowsRe_work.wim"
+        $WindowsReOpt         = Join-Path $Workspace "WindowsRe_optimized.wim"
+        if (Test-Path -LiteralPath $WindowsReWork) { Remove-Item -LiteralPath $WindowsReWork -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $WindowsReOpt)  { Remove-Item -LiteralPath $WindowsReOpt  -Force -ErrorAction SilentlyContinue }
+
+        attrib.exe -H -S -R "$WindowsRePath" 2>$null | Out-Null
+        takeown.exe /F "$WindowsRePath" /A 2>$null | Out-Null
+        icacls.exe "$WindowsRePath" /grant "*S-1-5-32-544:(F)" /C /Q 2>$null | Out-Null
+
+        Copy-Item -LiteralPath $WindowsRePath -Destination $WindowsReWork -Force -ErrorAction SilentlyContinue
+        Set-ItemProperty -LiteralPath $WindowsReWork -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+
+        if (Test-Path -LiteralPath $WindowsReWork) {
+            & $DismExe /Mount-Image /ImageFile:"$WindowsReWork" /Index:1 /MountDir:"$WindowsReDir" | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                & $DismExe /Image:"$WindowsReDir" /ScratchDir:"$ScratchDir" /Cleanup-Image /StartComponentCleanup /ResetBase /Quiet | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    & $DismExe /Image:"$WindowsReDir" /ScratchDir:"$ScratchDir" /Cleanup-Image /StartComponentCleanup /Quiet | Out-Null
+                }
+
+                & $DismExe /Unmount-Image /MountDir:"$WindowsReDir" /Commit | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    & $DismExe /Export-Image /SourceImageFile:"$WindowsReWork" /SourceIndex:1 /DestinationImageFile:"$WindowsReOpt" /Compress:max | Out-Null
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $WindowsReOpt) -and ((Get-Item -LiteralPath $WindowsReOpt).Length -gt 50MB)) {
+                        $WindowsReAfterBytes = (Get-Item -LiteralPath $WindowsReOpt).Length
+                        if ($WindowsReAfterBytes -lt $WindowsReBeforeBytes) {
+                            Move-Item -LiteralPath $WindowsReOpt -Destination $WindowsRePath -Force
+                            $WindowsReSavedMb   = [Math]::Round(($WindowsReBeforeBytes - $WindowsReAfterBytes) / 1MB, 1)
+                            $WindowsReCompacted = $true
+                            Write-StepOk "Winre.wim compacted cleanly (Saved $WindowsReSavedMb MB)."
+                        } else {
+                            Remove-Item -LiteralPath $WindowsReOpt -Force -ErrorAction SilentlyContinue
+                            Write-StepInfo "Winre.wim already optimal - kept original image."
+                        }
+                    } else {
+                        if (Test-Path -LiteralPath $WindowsReOpt) { Remove-Item -LiteralPath $WindowsReOpt -Force -ErrorAction SilentlyContinue }
+                        Write-StepWarn "Winre.wim re-export skipped - keeping original recovery image."
+                    }
+                } else {
+                    Write-StepWarn "Failed to commit Winre.wim (Code $LASTEXITCODE) - discarding changes to keep original intact."
+                    & $DismExe /Unmount-Image /MountDir:"$WindowsReDir" /Discard /Quiet | Out-Null
+                }
+            } else {
+                Write-StepWarn "Could not mount Winre.wim (Code $LASTEXITCODE) - skipping recovery compaction."
+            }
+            if (Test-Path -LiteralPath $WindowsReWork) { Remove-Item -LiteralPath $WindowsReWork -Force -ErrorAction SilentlyContinue }
+        }
+        attrib.exe +H +S "$WindowsRePath" 2>$null | Out-Null
+    } else {
+        Write-StepInfo "Winre.wim not present in this image - skipped."
+    }
+}
+
+if (-not $UpdatesApplied -and -not $NetFx3Succeeded) {
     Remove-Item -Path "$MountDir\Windows\WinSxS\Temp\*"        -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$MountDir\Windows\WinSxS\InstallTemp\*" -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -1480,9 +2391,9 @@ Remove-Item -Path "$MountDir\Windows\INF\setupapi.*.log"               -Force   
 Write-StepOk "Temporary servicing caches & build logs cleared."
 
 # ==============================================================================
-# [11/15] Custom Wallpapers & Post-Debloat Inventory
+# [11/15] Applying Custom Wallpapers
 # ==============================================================================
-Write-Phase 11 "Applying wallpapers & scanning post-debloat state"
+Write-Phase 11 "Applying wallpapers & verifying image state"
 
 if ($UseCustomWallpaper) {
     $HomeWallUrl = "https://raw.githubusercontent.com/epiphany-sudo/Nautilus_NZZT_Experimental/refs/heads/NZZT_Open/Wallpaper/NZZTHomeScreen.jpg"
@@ -1497,24 +2408,24 @@ if ($UseCustomWallpaper) {
 
     try {
         Invoke-WebRequest -Uri $HomeWallUrl -OutFile $TempHome -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
-        if ((Test-Path $TempHome) -and ((Get-Item $TempHome).Length -gt 10240)) {
+        if ((Test-Path -LiteralPath $TempHome) -and ((Get-Item -LiteralPath $TempHome).Length -gt 10240)) {
             foreach ($Dir in @($Wall4KDir, $WallStdDir)) {
-                if (Test-Path $Dir) {
+                if (Test-Path -LiteralPath $Dir) {
                     takeown.exe /F "$Dir" /R /A /D Y 2>$null | Out-Null
                     icacls.exe "$Dir" /grant "*S-1-5-32-544:(F)" /T /C /Q 2>$null | Out-Null
                 }
             }
-            if (Test-Path $Wall4KDir) {
-                Get-ChildItem -Path $Wall4KDir -Filter "*.jpg" -File | ForEach-Object {
-                    Set-ItemProperty -Path $_.FullName -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
-                    Copy-Item -Path $TempHome -Destination $_.FullName -Force
+            if (Test-Path -LiteralPath $Wall4KDir) {
+                Get-ChildItem -LiteralPath $Wall4KDir -Filter "*.jpg" -File | ForEach-Object {
+                    Set-ItemProperty -LiteralPath $_.FullName -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+                    Copy-Item -LiteralPath $TempHome -Destination $_.FullName -Force
                 }
             }
-            if (Test-Path $WallStdDir) {
+            if (Test-Path -LiteralPath $WallStdDir) {
                 foreach ($FileName in @("img0.jpg", "img19.jpg")) {
                     $TargetFile = Join-Path $WallStdDir $FileName
-                    if (Test-Path $TargetFile) { Set-ItemProperty -Path $TargetFile -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }
-                    Copy-Item -Path $TempHome -Destination $TargetFile -Force
+                    if (Test-Path -LiteralPath $TargetFile) { Set-ItemProperty -LiteralPath $TargetFile -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }
+                    Copy-Item -LiteralPath $TempHome -Destination $TargetFile -Force
                 }
             }
             Write-StepOk "Applied Nautilus desktop wallpapers (4K & standard)."
@@ -1525,12 +2436,12 @@ if ($UseCustomWallpaper) {
 
     try {
         Invoke-WebRequest -Uri $LockWallUrl -OutFile $TempLock -UseBasicParsing -TimeoutSec 30 -ErrorAction Stop
-        if ((Test-Path $TempLock) -and ((Get-Item $TempLock).Length -gt 10240) -and (Test-Path $ScreenDir)) {
+        if ((Test-Path -LiteralPath $TempLock) -and ((Get-Item -LiteralPath $TempLock).Length -gt 10240) -and (Test-Path -LiteralPath $ScreenDir)) {
             takeown.exe /F "$ScreenDir" /R /A /D Y 2>$null | Out-Null
             icacls.exe "$ScreenDir" /grant "*S-1-5-32-544:(F)" /T /C /Q 2>$null | Out-Null
             $LockTarget = Join-Path $ScreenDir "img100.jpg"
-            if (Test-Path $LockTarget) { Set-ItemProperty -Path $LockTarget -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }
-            Copy-Item -Path $TempLock -Destination $LockTarget -Force
+            if (Test-Path -LiteralPath $LockTarget) { Set-ItemProperty -LiteralPath $LockTarget -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }
+            Copy-Item -LiteralPath $TempLock -Destination $LockTarget -Force
             Write-StepOk "Applied Nautilus lock screen wallpaper."
         }
     } catch {
@@ -1540,12 +2451,7 @@ if ($UseCustomWallpaper) {
     Write-StepInfo "Keeping Windows default wallpapers."
 }
 
-$AfterCapabilities = @(Get-WindowsCapability -Path $MountDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Installed" })
-$AfterFeatures     = @(Get-WindowsOptionalFeature -Path $MountDir -ErrorAction SilentlyContinue | Where-Object { $_.State -eq "Enabled" })
-$AfterPkgScan      = dism.exe /Image:"$MountDir" /Get-Packages /English
-$AfterPkgNames     = @($AfterPkgScan | Select-String "Package Identity : " | ForEach-Object { $_.Line.Replace("Package Identity : ", "").Trim() })
-$AfterAppx         = @(Get-AppxProvisionedPackage -Path $MountDir -ErrorAction SilentlyContinue)
-Write-StepInfo "Post-debloat: $($AfterAppx.Count) AppX $script:cDot $($AfterFeatures.Count) Features $script:cDot $($AfterCapabilities.Count) FOD $script:cDot $($AfterPkgNames.Count) CBS"
+Write-StepInfo "Debloated baseline: $($AfterAppx.Count) AppX $script:cDot $($AfterFeatures.Count) Features $script:cDot $($AfterCapabilities.Count) FOD $script:cDot $($AfterPkgNames.Count) CBS"
 
 # ==============================================================================
 # [12/15] Committing & Optimizing install.wim
@@ -1562,13 +2468,15 @@ Start-Sleep -Seconds 3
 
 $UnmountSuccess = $false
 for ($try = 1; $try -le 3; $try++) {
-    dism.exe /Unmount-Image /MountDir:"$MountDir" /Commit
+    & $DismExe /Unmount-Image /MountDir:"$MountDir" /Commit
     if ($LASTEXITCODE -eq 0) { $UnmountSuccess = $true; break }
-    Write-StepWarn "Unmount attempt $try failed (Code: $LASTEXITCODE) - releasing handles and retrying..."
-    Get-Process -Name "DismHost" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Write-StepWarn "Unmount attempt $try failed (Code: $LASTEXITCODE) - waiting for handles to release and retrying..."
+    foreach ($h in @("zUSRCLASS", "zCOMPONENTS", "zDEFAULT", "zNTUSER", "zSOFTWARE", "zSYSTEM")) {
+        Ensure-HiveUnloaded $h
+    }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
-    Start-Sleep -Seconds 5
+    Start-Sleep -Seconds 8
 }
 if (-not $UnmountSuccess) {
     Write-StepErr "Failed to commit install.wim after 3 attempts."
@@ -1581,42 +2489,44 @@ $SourceFile    = "$ExtractDir\sources\install.$InstallSystem"
 $OptimizedFile = "$ExtractDir\sources\install_optimized.$DestExt"
 
 Write-StepSub "Exporting to install.$DestExt ($CompressType)..."
-dism.exe /Export-Image /SourceImageFile:"$SourceFile" /SourceIndex:$WimIndex /DestinationImageFile:"$OptimizedFile" /Compress:$CompressType | Out-Null
-if ($LASTEXITCODE -ne 0 -or !(Test-Path $OptimizedFile)) {
+& $DismExe /Export-Image /SourceImageFile:"$SourceFile" /SourceIndex:$WimIndex /DestinationImageFile:"$OptimizedFile" /Compress:$CompressType | Out-Null
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $OptimizedFile)) {
     Write-StepErr "Failed to export optimized image (Exit code: $LASTEXITCODE)."
     Exit 1
 }
 
-Remove-Item -Path $SourceFile -Force
-Rename-Item -Path $OptimizedFile -NewName "install.$DestExt"
+Remove-Item -LiteralPath $SourceFile -Force
+Rename-Item -LiteralPath $OptimizedFile -NewName "install.$DestExt"
 $InstallSystem = $DestExt
 Write-StepOk "Exported optimized install.$DestExt."
 
 # ==============================================================================
 # [13/15] Patching & Re-exporting boot.wim
 # ==============================================================================
-Write-Phase 13 "Patching & compacting boot.wim (WinPE drivers & bypass)"
+Write-Phase 13 "Patching & compacting boot.wim (Windows PE drivers & bypass)"
 
-$NeedBootPatch = $UseDriverInjection -or ($UseHardwareBypass -and $IsWin11)
+$NeedBootPatch = $UseDriverInjection -or ($UseHardwareBypass -and $IsWindows11)
 if ($NeedBootPatch) {
     Ensure-HiveUnloaded "zSYSTEM"
-    dism.exe /Mount-Image /ImageFile:"$ExtractDir\sources\boot.wim" /Index:2 /MountDir:"$MountDir" /Optimize
+    & $DismExe /Mount-Image /ImageFile:"$ExtractDir\sources\boot.wim" /Index:2 /MountDir:"$MountDir"
     if ($LASTEXITCODE -ne 0) {
         Write-StepErr "Failed to mount boot.wim (Exit code: $LASTEXITCODE)."
         Exit 1
     }
 
-    if ($UseDriverInjection -and (Test-Path $BootDriverFolder)) {
-        $BootInfCount = (Get-ChildItem -Path $BootDriverFolder -Recurse -Filter "*.inf" -File -ErrorAction SilentlyContinue | Measure-Object).Count
+    if ($UseDriverInjection -and (Test-Path -LiteralPath $BootDriverFolder)) {
+        $BootInfCount = (Get-ChildItem -LiteralPath $BootDriverFolder -Recurse -Filter "*.inf" -File -ErrorAction SilentlyContinue | Measure-Object).Count
         if ($BootInfCount -gt 0) {
-            Write-StepSub "Injecting $BootInfCount boot-critical driver(s) into WinPE..."
-            dism.exe /Image:"$MountDir" /Add-Driver /Driver:"$BootDriverFolder" /Recurse /ForceUnsigned | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-StepOk "WinPE drivers injected." }
-            else { Write-StepWarn "Some WinPE drivers failed to inject (Code: $LASTEXITCODE)." }
+            Write-StepSub "Injecting $BootInfCount boot-critical driver(s) into Windows PE..."
+            $bootDrvArgs = @("/Image:$MountDir", "/ScratchDir:$ScratchDir", "/Add-Driver", "/Driver:$BootDriverFolder", "/Recurse")
+            if ($AllowUnsignedDrivers) { $bootDrvArgs += "/ForceUnsigned" }
+            & $DismExe @bootDrvArgs | Out-Null
+            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) { Write-StepOk "Windows PE drivers injected." }
+            else { Write-StepWarn "Some Windows PE drivers failed to inject (Code: $LASTEXITCODE)." }
         }
     }
 
-    if ($UseHardwareBypass -and $IsWin11) {
+    if ($UseHardwareBypass -and $IsWindows11) {
         try {
             reg load HKLM\zSYSTEM "$MountDir\Windows\System32\config\SYSTEM" | Out-Null
             Set-RegistryValue 'HKLM\zSYSTEM\Setup\LabConfig' 'BypassCPUCheck'        'REG_DWORD' '1'
@@ -1627,17 +2537,17 @@ if ($NeedBootPatch) {
             Set-RegistryValue 'HKLM\zSYSTEM\Setup\MoSetup'   'AllowUpgradesWithUnsupportedTPMOrCPU' 'REG_DWORD' '1'
 
             $AppraiserDll = "$ExtractDir\sources\appraiserres.dll"
-            if (Test-Path $AppraiserDll) {
-                Set-ItemProperty -Path $AppraiserDll -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
-                Clear-Content -Path $AppraiserDll -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $AppraiserDll) {
+                Set-ItemProperty -LiteralPath $AppraiserDll -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+                Clear-Content -LiteralPath $AppraiserDll -Force -ErrorAction SilentlyContinue
             }
-            Write-StepOk "Hardware bypass patched in WinPE."
+            Write-StepOk "Hardware bypass patched in Windows PE."
         } finally {
             Ensure-HiveUnloaded "zSYSTEM"
         }
     }
 
-    dism.exe /Unmount-Image /MountDir:"$MountDir" /Commit
+    & $DismExe /Unmount-Image /MountDir:"$MountDir" /Commit
     if ($LASTEXITCODE -ne 0) {
         Write-StepErr "Failed to commit boot.wim (Exit code: $LASTEXITCODE)."
         Exit 1
@@ -1651,15 +2561,15 @@ if ($NeedBootPatch) {
 
     $BootExportOk = $true
     foreach ($idx in $BootIndexes) {
-        dism.exe /Export-Image /SourceImageFile:"$BootSrc" /SourceIndex:$idx /DestinationImageFile:"$BootOpt" /Compress:max | Out-Null
+        & $DismExe /Export-Image /SourceImageFile:"$BootSrc" /SourceIndex:$idx /DestinationImageFile:"$BootOpt" /Compress:max | Out-Null
         if ($LASTEXITCODE -ne 0) { $BootExportOk = $false; break }
     }
-    if ($BootExportOk -and (Test-Path $BootOpt)) {
-        Remove-Item -Path $BootSrc -Force
-        Rename-Item -Path $BootOpt -NewName "boot.wim"
+    if ($BootExportOk -and (Test-Path -LiteralPath $BootOpt)) {
+        Remove-Item -LiteralPath $BootSrc -Force
+        Rename-Item -LiteralPath $BootOpt -NewName "boot.wim"
         Write-StepOk "boot.wim compacted."
     } else {
-        if (Test-Path $BootOpt) { Remove-Item -Path $BootOpt -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $BootOpt) { Remove-Item -LiteralPath $BootOpt -Force -ErrorAction SilentlyContinue }
         Write-StepWarn "boot.wim re-export skipped - keeping committed boot.wim."
     }
 } else {
@@ -1667,11 +2577,17 @@ if ($NeedBootPatch) {
 }
 
 # ==============================================================================
-# [14/15] Integrating OS-Specific autounattend.xml & Offline Post-Install ($OEM$)
+# [14/15] Integrating ei.cfg, OS-Specific autounattend.xml & Post-Install ($OEM$)
 # ==============================================================================
-Write-Phase 14 "Generating $OsFamily autounattend.xml & post-install bundle"
+Write-Phase 14 "Generating ei.cfg, $OsFamily autounattend.xml & post-install bundle"
 
-$XmlWin11 = @'
+# Prevent OEM UEFI BIOS product key mismatches when installing a single-index edition
+$EiCfgPath    = "$ExtractDir\sources\ei.cfg"
+$EiCfgContent = "[Channel]`r`n_Default`r`n[VL]`r`n0`r`n"
+[System.IO.File]::WriteAllText($EiCfgPath, $EiCfgContent, (New-Object System.Text.UTF8Encoding $false))
+Write-StepOk "Generated sources\ei.cfg (OEM BIOS key mismatch protection)."
+
+$XmlWindows11 = @'
 <?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
     <settings pass="oobeSystem">
@@ -1687,7 +2603,7 @@ $XmlWin11 = @'
                 <SynchronousCommand wcm:action="add">
                     <Order>1</Order>
                     <Description>Re-register Windows Security UI (SecHealthUI)</Description>
-                    <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$pkgs = Get-AppxPackage -AllUsers *SecHealthUI*; if ($pkgs) { $pkgs | ForEach-Object { Add-AppxPackage -DisableDevelopmentMode -Register ($_.InstallLocation + '\AppXManifest.xml') -ErrorAction SilentlyContinue } } else { $appx = Get-ChildItem 'C:\Windows\System32\SecurityHealth' -Recurse -Filter '*SecHealthUI*.appx' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($appx) { Add-AppxPackage -Path $appx.FullName -ErrorAction SilentlyContinue } }; Start-Service SecurityHealthService -ErrorAction SilentlyContinue"</CommandLine>
+                    <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$pkgs = Get-AppxPackage -AllUsers *SecHealthUI*; if ($pkgs) { $pkgs | ForEach-Object { Add-AppxPackage -DisableDevelopmentMode -Register ($_.InstallLocation + '\AppXManifest.xml') -ErrorAction SilentlyContinue } } else { $appx = Get-ChildItem 'C:\Windows\System32\SecurityHealth' -Recurse -Filter '*SecHealthUI*.appx*' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($appx) { Add-AppxPackage -Path $appx.FullName -ErrorAction SilentlyContinue } }; Start-Service SecurityHealthService -ErrorAction SilentlyContinue"</CommandLine>
                 </SynchronousCommand>
                 <SynchronousCommand wcm:action="add">
                     <Order>2</Order>
@@ -1727,7 +2643,7 @@ $XmlWin11 = @'
 </unattend>
 '@
 
-$XmlWin10 = @'
+$XmlWindows10 = @'
 <?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
     <settings pass="oobeSystem">
@@ -1790,7 +2706,7 @@ $XmlWin10 = @'
 </unattend>
 '@
 
-$SelectedXml  = if ($IsWin11) { $XmlWin11 } else { $XmlWin10 }
+$SelectedXml  = if ($IsWindows11) { $XmlWindows11 } else { $XmlWindows10 }
 $UnattendPath = "$ExtractDir\autounattend.xml"
 if (Test-Path -LiteralPath $UnattendPath) {
     attrib.exe -R -H -S "$UnattendPath" 2>$null | Out-Null
@@ -1806,6 +2722,7 @@ if ($BrowserChoice -ne "0" -or $UseVcRedist) {
 
     $SetupCmdLines = @(
         '@echo off',
+        'setlocal EnableDelayedExpansion',
         'title PastelPink Nautilus Post-Install',
         'cd /d "%~dp0"',
         'if exist "%~dp0nautilus.done" exit /b 0'
@@ -1821,8 +2738,11 @@ if ($BrowserChoice -ne "0" -or $UseVcRedist) {
             $VcDest = Join-Path $OemScriptsDir $Vc.Name
             try {
                 Invoke-WebRequest -Uri $Vc.Url -OutFile $VcDest -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
-                if ((Test-Path $VcDest) -and ((Get-Item $VcDest).Length -gt 1MB)) {
-                    $SetupCmdLines += "if exist `"%~dp0$($Vc.Name)`" (start /wait `"`" `"%~dp0$($Vc.Name)`" /install /quiet /norestart & del /f /q `"%~dp0$($Vc.Name)`" >nul 2>&1)"
+                if ((Test-Path -LiteralPath $VcDest) -and ((Get-Item -LiteralPath $VcDest).Length -gt 1MB)) {
+                    $SetupCmdLines += "if exist `"%~dp0$($Vc.Name)`" ("
+                    $SetupCmdLines += "    start /wait `"`" `"%~dp0$($Vc.Name)`" /install /quiet /norestart"
+                    $SetupCmdLines += "    del /f /q `"%~dp0$($Vc.Name)`" >nul 2>&1"
+                    $SetupCmdLines += ")"
                     Write-StepOk "Bundled $($Vc.Name)"
                 }
             } catch {
@@ -1835,21 +2755,27 @@ if ($BrowserChoice -ne "0" -or $UseVcRedist) {
         $BrowserPkg = $null
         switch ($BrowserChoice) {
             "1" {
-                # Query recent 25 releases to avoid /releases/latest hitting Android tags
                 try {
-                    $Rels  = Invoke-RestMethod -Uri "https://api.github.com/repos/brave/brave-browser/releases?per_page=25" -Headers @{ "User-Agent" = "NautilusBuilder" } -TimeoutSec 30
-                    $Asset = $Rels | Where-Object { -not $_.prerelease } |
-                        ForEach-Object { $_.assets } |
-                        Where-Object { $_.name -eq "BraveBrowserStandaloneSilentSetup.exe" -or $_.name -eq "BraveBrowserStandaloneSetup.exe" } |
-                        Select-Object -First 1
+                    $Asset  = $null
+                    $Latest = Invoke-RestMethod -Uri "https://api.github.com/repos/brave/brave-browser/releases/latest" -Headers @{ "User-Agent" = "NautilusBuilder" } -TimeoutSec 30
+                    $Asset  = $Latest.assets | Where-Object { $_.name -eq "BraveBrowserStandaloneSetup.exe" } | Select-Object -First 1
+
+                    if (-not $Asset) {
+                        $Rels  = Invoke-RestMethod -Uri "https://api.github.com/repos/brave/brave-browser/releases?per_page=50" -Headers @{ "User-Agent" = "NautilusBuilder" } -TimeoutSec 30
+                        $Asset = $Rels | Where-Object { -not $_.prerelease } |
+                            ForEach-Object { $_.assets } |
+                            Where-Object { $_.name -eq "BraveBrowserStandaloneSetup.exe" } |
+                            Select-Object -First 1
+                    }
+
                     if ($Asset) {
                         $BrowserPkg = @{
                             Name = $Asset.name
                             Url  = $Asset.browser_download_url
-                            Cmd  = "start /wait `"`" `"%~dp0$($Asset.name)`" --install --silent --system-level"
+                            Cmd  = "start /wait `"`" `"%~dp0$($Asset.name)`" /silent /install"
                         }
                     } else {
-                        Write-StepWarn "Could not find Brave Windows standalone asset in latest GitHub releases."
+                        Write-StepWarn "Could not find BraveBrowserStandaloneSetup.exe in recent GitHub releases."
                     }
                 } catch {
                     Write-StepWarn "Could not resolve Brave offline release from GitHub: $($_.Exception.Message)"
@@ -1874,22 +2800,39 @@ if ($BrowserChoice -ne "0" -or $UseVcRedist) {
         if ($BrowserPkg) {
             Write-StepSub "Downloading $BrowserLabel ($($BrowserPkg.Name))..."
             $BrowserDest = Join-Path $OemScriptsDir $BrowserPkg.Name
-            try {
-                if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-                    & curl.exe -L --fail --retry 3 --connect-timeout 30 -o "$BrowserDest" "$($BrowserPkg.Url)" | Out-Null
-                } else {
+            $BrowserOk   = $false
+
+            if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                & curl.exe -sS -L --fail --retry 3 --connect-timeout 30 -o "$BrowserDest" "$($BrowserPkg.Url)" 2>$null | Out-Null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $BrowserDest) -and ((Get-Item -LiteralPath $BrowserDest).Length -gt 20MB)) {
+                    $BrowserOk = $true
+                }
+            }
+            if (-not $BrowserOk) {
+                Write-StepInfo "curl unavailable or failed - falling back to Invoke-WebRequest..."
+                if (Test-Path -LiteralPath $BrowserDest) { Remove-Item -LiteralPath $BrowserDest -Force -ErrorAction SilentlyContinue }
+                try {
                     Invoke-WebRequest -Uri $BrowserPkg.Url -OutFile $BrowserDest -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
+                    if ((Test-Path -LiteralPath $BrowserDest) -and ((Get-Item -LiteralPath $BrowserDest).Length -gt 20MB)) {
+                        $BrowserOk = $true
+                    }
+                } catch {
+                    Write-StepWarn "Failed to download ${BrowserLabel}: $($_.Exception.Message)"
                 }
-                if ((Test-Path $BrowserDest) -and ((Get-Item $BrowserDest).Length -gt 20MB)) {
-                    $sizeMb = [Math]::Round((Get-Item $BrowserDest).Length / 1MB, 1)
-                    $SetupCmdLines += "if exist `"%~dp0$($BrowserPkg.Name)`" ($($BrowserPkg.Cmd) && del /f /q `"%~dp0$($BrowserPkg.Name)`" >nul 2>&1)"
-                    Write-StepOk "Bundled $($BrowserPkg.Name) ($sizeMb MB - 100% offline)"
-                } else {
-                    Remove-Item -Path $BrowserDest -Force -ErrorAction SilentlyContinue
-                    Write-StepWarn "Downloaded browser file looks incomplete - skipped."
-                }
-            } catch {
-                Write-StepWarn "Failed to download ${BrowserLabel}: $($_.Exception.Message)"
+            }
+
+            if ($BrowserOk) {
+                $sizeMb = [Math]::Round((Get-Item -LiteralPath $BrowserDest).Length / 1MB, 1)
+                # Clean up the offline installer on both exit code 0 (success) and 3010 (success, reboot pending)
+                $SetupCmdLines += "if exist `"%~dp0$($BrowserPkg.Name)`" ("
+                $SetupCmdLines += "    $($BrowserPkg.Cmd)"
+                $SetupCmdLines += "    if `"!errorlevel!`"==`"0`" del /f /q `"%~dp0$($BrowserPkg.Name)`" >nul 2>&1"
+                $SetupCmdLines += "    if `"!errorlevel!`"==`"3010`" del /f /q `"%~dp0$($BrowserPkg.Name)`" >nul 2>&1"
+                $SetupCmdLines += ")"
+                Write-StepOk "Bundled $($BrowserPkg.Name) ($sizeMb MB - 100% offline)"
+            } else {
+                if (Test-Path -LiteralPath $BrowserDest) { Remove-Item -LiteralPath $BrowserDest -Force -ErrorAction SilentlyContinue }
+                Write-StepWarn "Downloaded browser file looks incomplete - skipped."
             }
         }
     }
@@ -1902,13 +2845,13 @@ if ($BrowserChoice -ne "0" -or $UseVcRedist) {
         Set-ItemProperty -LiteralPath $SetupCompletePath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     }
     [System.IO.File]::WriteAllLines($SetupCompletePath, $SetupCmdLines, (New-Object System.Text.UTF8Encoding $false))
-    Write-StepOk "SetupComplete.cmd staged in `$OEM` (with FirstLogon OEM-key fallback)."
+    Write-StepOk "SetupComplete.cmd staged in `$OEM`$ (with FirstLogon OEM-key fallback)."
 }
 
 # ==============================================================================
-# [15/15] Trimming ISO Shell, Building Bootable ISO & Generating Summary Report
+# [15/15] Trimming Standard ISO Folders, Building Bootable ISO & Generating Report
 # ==============================================================================
-Write-Phase 15 "Trimming ISO shell, packaging bootable ISO & generating report"
+Write-Phase 15 "Packaging bootable ISO & generating summary report"
 
 $IsoTrimFolders = @(
     "$ExtractDir\support",
@@ -1918,8 +2861,8 @@ if ($NetFx3Succeeded) {
     $IsoTrimFolders += "$ExtractDir\sources\sxs"
 }
 foreach ($Dir in $IsoTrimFolders) {
-    if (Test-Path $Dir) {
-        Remove-Item -Path $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Dir) {
+        Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
         Write-StepInfo "Trimmed ISO folder: $($Dir.Replace($ExtractDir, ''))"
     }
 }
@@ -1944,7 +2887,7 @@ if (-not $OscdimgPath) {
 }
 
 $FinalIsoDir = Split-Path -Path $FinalISO -Parent
-if (-not [string]::IsNullOrWhiteSpace($FinalIsoDir) -and -not (Test-Path $FinalIsoDir)) {
+if (-not [string]::IsNullOrWhiteSpace($FinalIsoDir) -and -not (Test-Path -LiteralPath $FinalIsoDir)) {
     New-Item -ItemType Directory -Force -Path $FinalIsoDir | Out-Null
 }
 
@@ -1952,11 +2895,13 @@ Write-StepSub "Building ISO image..."
 $BuildArgs = "-m -o -u2 -udfver102 -bootdata:2#p0,e,bboot\etfsboot.com#pEF,e,befi\microsoft\boot\efisys.bin `"$ExtractDir`" `"$FinalISO`""
 $Proc      = Start-Process -FilePath $OscdimgPath -ArgumentList $BuildArgs -WorkingDirectory $ExtractDir -Wait -NoNewWindow -PassThru
 
-if ($Proc.ExitCode -eq 0 -and (Test-Path $FinalISO)) {
-    $FinalIsoBytes = (Get-Item $FinalISO).Length
+if ($Proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $FinalISO)) {
+    $FinalIsoBytes = (Get-Item -LiteralPath $FinalISO).Length
     $OrigGb        = [Math]::Round($OriginalIsoBytes / 1GB, 2)
     $FinalGb       = [Math]::Round($FinalIsoBytes / 1GB, 2)
-    $SavedGb       = [Math]::Round(($OriginalIsoBytes - $FinalIsoBytes) / 1GB, 2)
+    $DeltaGb       = [Math]::Round(($FinalIsoBytes - $OriginalIsoBytes) / 1GB, 2)
+    $DeltaLabel    = if ($DeltaGb -le 0) { "Saved $([Math]::Abs($DeltaGb)) GB" } else { "+$DeltaGb GB" }
+    $ReportDelta   = if ($DeltaGb -le 0) { "$DeltaGb GB" } else { "+$DeltaGb GB" }
     $Sha256Hash    = (Get-FileHash -Path $FinalISO -Algorithm SHA256).Hash.ToLowerInvariant()
     $IsoFileName   = Split-Path -Path $FinalISO -Leaf
 
@@ -1965,29 +2910,33 @@ if ($Proc.ExitCode -eq 0 -and (Test-Path $FinalISO)) {
     $RemovedAppx = [Math]::Max(0, $AppxScan.Count - $AfterAppx.Count)
     $RemovedFeat = [Math]::Max(0, $InstalledFeatures.Count - $AfterFeatures.Count)
     $RemovedCaps = [Math]::Max(0, $InstalledCapabilities.Count - $AfterCapabilities.Count)
-    $RemovedPkgs = [Math]::Max(0, $PkgNames.Count - $AfterPkgNames.Count)
+
+    $WindowsReReportText = if ($WindowsReCompacted) { "Compacted (Saved $WindowsReSavedMb MB)" } elseif ($UseCompactWindowsRE) { "Preserved (Already optimal/skipped)" } else { "Disabled (Untouched)" }
 
     $ReportLines = @(
         "====================================================",
-        "  PastelPink Nautilus - Build Summary Report",
+        "  PastelPink Nautilus ($ScriptVersionLabel) - Build Summary Report",
         "====================================================",
         "Build Date       : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
+        "Builder Channel  : $script:ChannelName ($ScriptVersionLabel)",
         "Target OS        : $OsVersionId",
         "Output ISO       : $FinalISO",
         "SHA256           : $Sha256Hash",
         "Original Size    : $OrigGb GB",
-        "Final Size       : $FinalGb GB (Delta: -$SavedGb GB)",
+        "Final Size       : $FinalGb GB (Delta: $ReportDelta)",
         "Image Format     : $($InstallSystem.ToUpperInvariant())",
         "----------------------------------------------------",
-        "Debloat Statistics:",
+        "Debloat Statistics (Pre-Update Baseline):",
         "  - Provisioned AppX Removed   : $RemovedAppx ($($AppxScan.Count) -> $($AfterAppx.Count))",
         "  - Optional Features Purged   : $RemovedFeat ($($InstalledFeatures.Count) -> $($AfterFeatures.Count))",
         "  - Capabilities (FOD) Removed : $RemovedCaps ($($InstalledCapabilities.Count) -> $($AfterCapabilities.Count))",
-        "  - CBS Packages Removed       : $RemovedPkgs ($($PkgNames.Count) -> $($AfterPkgNames.Count))",
+        "  - CBS Packages Removed       : $CbsRemoved (Store count: $($PkgNames.Count) -> $($AfterPkgNames.Count))",
         "----------------------------------------------------",
         "Included Features:",
+        "  - .NET Framework 3.5 (SxS)   : $NetFx3Succeeded",
         "  - Windows Updates            : $UpdatesApplied ($UpdateDisplay)",
-        "  - Hardware Bypass            : $($UseHardwareBypass -and $IsWin11)",
+        "  - Hardware Bypass            : $($UseHardwareBypass -and $IsWindows11)",
+        "  - Windows Recovery Image     : $WindowsReReportText",
         "  - Post-Install Browser       : $BrowserLabel",
         "  - Visual C++ Redistributable : $UseVcRedist",
         "===================================================="
@@ -2002,7 +2951,7 @@ if ($Proc.ExitCode -eq 0 -and (Test-Path $FinalISO)) {
     Write-Host "$script:Mint  $script:cBL$doneLine$script:cBR$script:Reset"
     Write-StepOk   "OS     : $OsVersionId"
     Write-StepOk   "ISO    : $FinalISO"
-    Write-StepInfo "Size   : $OrigGb GB -> $FinalGb GB (Saved $SavedGb GB)"
+    Write-StepInfo "Size   : $OrigGb GB -> $FinalGb GB ($DeltaLabel)"
     Write-StepInfo "SHA256 : $Sha256Hash"
     Write-StepInfo "Report : $ReportPath"
 } else {
@@ -2011,17 +2960,25 @@ if ($Proc.ExitCode -eq 0 -and (Test-Path $FinalISO)) {
 }
 
 } finally {
-    if ($DefenderExcluded) {
-        Remove-MpPreference -ExclusionPath "$Workspace" -ErrorAction SilentlyContinue | Out-Null
+    $env:TEMP = $OrigTemp
+    $env:TMP  = $OrigTmp
+    Set-ConsoleQuickEdit $true
+    foreach ($exPath in $DefenderExclusions) {
+        Remove-MpPreference -ExclusionPath "$exPath" -ErrorAction SilentlyContinue | Out-Null
     }
 }
 
 Write-Host ""
-if ((Read-Input "Delete workspace '$Workspace'? [Y/N]" "Y").ToUpperInvariant() -eq "Y") {
-    attrib -R "$Workspace\*.*" /S /D 2>$null | Out-Null
-    Remove-Item -Path $Workspace -Recurse -Force -ErrorAction SilentlyContinue
+$ShouldDeleteWorkspace = if ($script:IsAutoRun) { (-not [bool]$KeepWorkspace) } else { ((Read-Input "Delete workspace '$Workspace'? [Y/N]" "Y").ToUpperInvariant() -eq "Y") }
+if ($ShouldDeleteWorkspace) {
+    attrib.exe -R -H -S "$Workspace\*.*" /S /D 2>$null | Out-Null
+    Remove-Item -LiteralPath $Workspace -Recurse -Force -ErrorAction SilentlyContinue
     Write-StepOk "Workspace cleaned up."
 }
 
 Write-Host ""
-Read-Host "Press Enter to exit"
+
+if (-not $script:IsAutoRun) {
+    Write-Host ""
+    Read-Host "Press Enter to exit"
+}
