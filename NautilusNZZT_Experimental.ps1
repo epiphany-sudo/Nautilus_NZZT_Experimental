@@ -43,7 +43,7 @@ $script:UupSummaryLabel  = "UUPdump (Windows 11 26H2 Build 26300.xxxxx)"
 $script:IsAutoRun = [bool]$AutoRun
 
 # ==============================================================================
-# PastelPink Nautilus Bombsd1
+# PastelPink Nautilus Bombs
 # ==============================================================================
 $script:ESC         = [char]27
 $script:Pink        = "$script:ESC[38;2;255;183;197m" # #FFB7C5
@@ -334,7 +334,8 @@ function Invoke-FetchUupDumpIso {
         [string]$BuildRegex   = "",
         [bool]$AllowInsider   = $false,
         [string]$Language     = "en-us",
-        [string]$Edition      = "professional"   )
+        [string]$Edition      = "professional"
+    )
     Write-StepSub "Querying UUPdump API ($script:UupSummaryLabel)..."
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
@@ -357,12 +358,13 @@ function Invoke-FetchUupDumpIso {
     }
 
     # Filter strictly by architecture, target build regex (26300.xxxxx for Experimental)
+    $nonOsPattern = "OOBE Update|Dynamic Update|Cumulative Update|Servicing Stack|Setup|Safe OS|\.NET|Server|Feature on Demand|Language Pack|Malicious Software|Intelligence Update|Defender|Driver"
     $candidates = @(
         $buildList | Where-Object {
             $bNum   = [string]$_.build
             $bTitle = [string]$_.title
             $archOk = ($_.arch -eq "amd64")
-            $baseOk = ($bTitle -notmatch "Server|Feature on Demand|Language Pack|Dynamic Update|Cumulative Update")
+            $baseOk = ($bTitle -match "Windows 11") -and ($bTitle -notmatch $nonOsPattern)
             $branchOk = if (-not [string]::IsNullOrWhiteSpace($BuildRegex)) {
                 ($bNum -match $BuildRegex) -or ($bTitle -match "\($($BuildRegex.TrimStart('^'))\d+\)")
             } elseif (-not $AllowInsider) {
@@ -380,7 +382,40 @@ function Invoke-FetchUupDumpIso {
         return $null
     }
 
-    $selected    = $candidates[0]
+    $selected     = $null
+    $targetEd     = $Edition.ToLowerInvariant()
+    $checkedCount = 0
+    $apiErrors    = 0
+    foreach ($cand in ($candidates | Select-Object -First 8)) {
+        $checkedCount++
+        try {
+            $edUrl  = "https://api.uupdump.net/listeditions.php?lang=$Language&id=$($cand.uuid)"
+            $edResp = Invoke-RestMethod -Uri $edUrl -Headers @{ "User-Agent" = "Mozilla/5.0" } -TimeoutSec 20 -ErrorAction Stop
+            $edList = @()
+            $rawEd  = $edResp.response.editionList
+            if ($rawEd -is [System.Collections.IEnumerable] -and $rawEd -isnot [string]) {
+                $edList = @($rawEd | ForEach-Object { ([string]$_).ToLowerInvariant() })
+            } elseif ($null -ne $rawEd) {
+                $edList = @($rawEd.PSObject.Properties | ForEach-Object { $_.Name.ToLowerInvariant() })
+            }
+            if ($edList -contains $targetEd) {
+                $selected = $cand
+                break
+            }
+        } catch {
+            $apiErrors++
+        }
+        Start-Sleep -Milliseconds 350
+    }
+    if (-not $selected) {
+        if ($apiErrors -eq $checkedCount) {
+            $selected = $candidates[0]
+        } else {
+            Write-StepErr "No installable UUP build containing edition '$Edition' found for query '$SearchQuery'."
+            return $null
+        }
+    }
+
     $uupId       = [string]$selected.uuid
     $uupTitle    = [string]$selected.title
     $uupBuildTag = ([string]$selected.build) -replace '[^0-9\.]', ''
@@ -406,6 +441,9 @@ function Invoke-FetchUupDumpIso {
         $dlUrl   = "https://uupdump.net/get.php?id=$uupId&pack=$Language&edition=$Edition"
         Write-StepSub "Downloading UUP dump converter & aria2c package..."
         $gotZip  = Invoke-DownloadFileRobust -Url $dlUrl -DestinationPath $zipPath -MinBytes 2048 -TimeoutSec 120 -PostBody "autodl=2&updates=1&cleanup=1"
+        if (-not $gotZip -or -not (Test-IsZipArchive $zipPath)) {
+            $gotZip = Invoke-DownloadFileRobust -Url $dlUrl -DestinationPath $zipPath -MinBytes 2048 -TimeoutSec 120 -PostBody "autodl=2"
+        }
         if (-not $gotZip -or -not (Test-IsZipArchive $zipPath)) {
             Write-StepErr "Failed to download a valid UUP dump ZIP converter package (rate-limited or invalid response)."
             return $null
@@ -1853,7 +1891,7 @@ $CbsTargetPatterns = @(
     "*Client-AssignedAccess*",
     "*Windows-PAW*",
 
-    # Deep clean 
+    # Deep clean
     "*Holographic-Desktop*",
     "*ApplicationGuard*",
     "*Windows-HVSI*",
