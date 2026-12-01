@@ -88,7 +88,7 @@ jobs:
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) {
-              throw "Secret RCLONE_CONF is empty. Please add your rclone.conf content to GitHub Repository Secrets."
+              throw "Secret RCLONE_CONF is empty. Add your rclone.conf (raw or Base64) to GitHub Repository Secrets."
           }
 
           $rcloneDir = "C:\Tools\rclone"
@@ -100,13 +100,41 @@ jobs:
           $exe = Get-ChildItem -LiteralPath $rcloneDir -Recurse -Filter "rclone.exe" -File | Select-Object -First 1
           Copy-Item -LiteralPath $exe.FullName -Destination "C:\Windows\System32\rclone.exe" -Force
 
-          $cfgDir = Join-Path $env:APPDATA "rclone"
-          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-          [System.IO.File]::WriteAllText((Join-Path $cfgDir "rclone.conf"), $env:RCLONE_CONF, (New-Object System.Text.UTF8Encoding $false))
+          # Support both Base64-encoded rclone.conf and raw INI text
+          $confRaw = $env:RCLONE_CONF.Trim()
+          if ($confRaw -notmatch '=' -and -not $confRaw.StartsWith('[') -and -not $confRaw.StartsWith('{')) {
+              try {
+                  $b64Clean = ($confRaw -replace '\s+', '')
+                  $decoded  = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64Clean))
+                  if ($decoded -match 'type\s*=') {
+                      $confRaw = $decoded.Trim()
+                      Write-Host "Decoded Base64 RCLONE_CONF successfully."
+                  }
+              } catch {
+                  # Fall back to raw text parsing
+              }
+          }
 
-          $remotes = @(rclone listremotes | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+          # Strip separator lines (-----) and auto-prepend [gdrive] if header was omitted
+          $confRaw = ($confRaw -split "`r?`n" | Where-Object { $_ -notmatch '^\s*-{5,}\s*$' }) -join "`n"
+          if ($confRaw -notmatch '(?m)^\s*\[[^\]]+\]\s*$') {
+              if ($confRaw -match '(?m)^\s*type\s*=') {
+                  Write-Warning "No [remote] header found in RCLONE_CONF - prepending [gdrive] automatically."
+                  $confRaw = "[gdrive]`n" + $confRaw
+              } elseif ($confRaw.StartsWith("{") -and $confRaw.EndsWith("}")) {
+                  Write-Warning "Raw token JSON detected in RCLONE_CONF - wrapping into [gdrive] profile."
+                  $confRaw = "[gdrive]`ntype = drive`nscope = drive`ntoken = $confRaw"
+              }
+          }
+
+          $cfgPath = Join-Path $rcloneDir "rclone.conf"
+          [System.IO.File]::WriteAllText($cfgPath, ($confRaw + "`n"), (New-Object System.Text.UTF8Encoding $false))
+          "RCLONE_CONFIG=$cfgPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $remotes = @(rclone --config "$cfgPath" listremotes | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
           if ($remotes.Count -eq 0) {
-              throw "No valid remote found inside RCLONE_CONF."
+              $lineCount = ($confRaw -split "`r?`n").Count
+              throw "No valid remote found inside RCLONE_CONF (lines: $lineCount, chars: $($confRaw.Length)). Check your secret value."
           }
           $remote = if ($remotes -contains "gdrive:") { "gdrive:" } else { $remotes[0] }
           $rootFolder = if (-not [string]::IsNullOrWhiteSpace($env:GDRIVE_ROOT_FOLDER)) {
@@ -116,7 +144,7 @@ jobs:
           }
 
           # Verify Google Drive connection & ensure root folder exists
-          rclone mkdir "${remote}${rootFolder}"
+          rclone --config "$cfgPath" mkdir "${remote}${rootFolder}"
           if ($LASTEXITCODE -ne 0) {
               throw "Failed to connect to Google Drive remote '$remote'. Check RCLONE_CONF token validity."
           }
