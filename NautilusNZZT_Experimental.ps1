@@ -279,7 +279,7 @@ function Invoke-DownloadFileRobust {
     param(
         [string]$Url,
         [string]$DestinationPath,
-        [int]$MinBytes = 1048576,
+        [long]$MinBytes = 1048576,
         [int]$TimeoutSec = 600,
         [string]$PostBody = ""
     )
@@ -300,6 +300,8 @@ function Invoke-DownloadFileRobust {
     }
     if (-not $ok) {
         if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        $origProg = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'
         try {
             if (-not [string]::IsNullOrWhiteSpace($PostBody)) {
                 Invoke-WebRequest -Uri $Url -Method Post -Body $PostBody -ContentType "application/x-www-form-urlencoded" `
@@ -316,6 +318,8 @@ function Invoke-DownloadFileRobust {
             }
         } catch {
             Write-StepWarn "Download fallback error: $($_.Exception.Message)"
+        } finally {
+            $ProgressPreference = $origProg
         }
     }
 
@@ -459,27 +463,31 @@ function Invoke-FetchUupDumpIso {
             Set-Content -LiteralPath $cfgFile -Value $cfg -Encoding ASCII
         }
 
-        $cmdFile = Join-Path $workDir "uup_download_windows.cmd"
-        if (Test-Path -LiteralPath $cmdFile) {
-            $cmdText = Get-Content -LiteralPath $cmdFile -Raw
+        Get-ChildItem -LiteralPath $workDir -Filter "*.cmd" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $cmdText = Get-Content -LiteralPath $_.FullName -Raw
             $cmdText = [regex]::Replace($cmdText, '(?im)^([ \t]*)pause\b', '$1rem pause')
-            Set-Content -LiteralPath $cmdFile -Value $cmdText -Encoding ASCII
+            Set-Content -LiteralPath $_.FullName -Value $cmdText -Encoding ASCII
         }
 
         Write-StepSub "Running aria2c & UUP ISO compiler (this takes ~10-15 minutes)..."
         Push-Location $workDir
         try {
-            cmd.exe /c "echo.| uup_download_windows.cmd"
+            & cmd.exe /c "echo.| uup_download_windows.cmd" | Out-Host
         } finally {
             Pop-Location
         }
 
-        $builtIso = Get-ChildItem -LiteralPath $workDir -Filter "*.iso" -File | Select-Object -First 1
+        $builtIso = Get-ChildItem -LiteralPath $workDir -Recurse -Filter "*.iso" -File -ErrorAction SilentlyContinue |
+            Sort-Object Length -Descending | Select-Object -First 1
         if (-not $builtIso -or $builtIso.Length -lt 3GB) {
             Write-StepErr "UUP dump failed to compile a valid base ISO."
             return $null
         }
 
+        if (Test-Path -LiteralPath $cachedIso) {
+            attrib.exe -R -H -S "$cachedIso" 2>$null | Out-Null
+            Remove-Item -LiteralPath $cachedIso -Force -ErrorAction SilentlyContinue
+        }
         Move-Item -LiteralPath $builtIso.FullName -Destination $cachedIso -Force
         $sizeGb = [Math]::Round((Get-Item -LiteralPath $cachedIso).Length / 1GB, 2)
         Write-StepOk "Compiled base ISO ready: $cachedIso ($sizeGb GB)"
@@ -1206,6 +1214,11 @@ $ScriptVersionLabel = $ScriptVersion
 if (-not $script:IsAutoRun) {
     $Workspace = Read-Input "Workspace directory" $Workspace
 }
+$Workspace = [System.IO.Path]::GetFullPath($Workspace).TrimEnd('\')
+if ($Workspace -match '^[A-Za-z]:$') {
+    Write-StepErr "Workspace cannot be a drive root ('$Workspace\'). Use a dedicated subfolder (e.g. $Workspace\NautilusBuilder)."
+    Exit 1
+}
 $MountDir        = Join-Path $Workspace "Mount"
 $WindowsReDir    = Join-Path $Workspace "WindowsRemount"
 $ScratchDir      = Join-Path $Workspace "Scratch"
@@ -1238,6 +1251,7 @@ if ($IsoSourceChoice -eq "3") {
         Write-StepErr "ISO file not found at '$IsoPath'."
         Exit 1
     }
+    $IsoPath = [System.IO.Path]::GetFullPath($IsoPath)
     if (Test-IsSubPath $IsoPath $Workspace) {
         Write-StepErr "Source ISO cannot be inside Workspace '$Workspace' (Phase 01 wipes Workspace). Move it outside."
         Exit 1
@@ -1248,6 +1262,7 @@ if (-not $script:IsAutoRun) {
     $FinalISO          = Read-Input "Output ISO path" $FinalISO
     $CompressionChoice = Read-Input "Image compression [1] WIM (Fast)  [2] ESD (Compact)" $CompressionChoice
 }
+$FinalISO = [System.IO.Path]::GetFullPath($FinalISO)
 if (Test-IsSubPath $FinalISO $Workspace) {
     Write-StepErr "Output ISO cannot be inside Workspace '$Workspace' (it would be wiped during cleanup). Choose another path."
     Exit 1
@@ -1276,7 +1291,7 @@ if ($UseDriverInjection) {
             Write-StepErr "Driver folder cannot be inside Workspace (it would be wiped during cleanup). Move it outside '$Workspace'."
             Exit 1
         }
-        $DriverFolder = $DriverInput
+        $DriverFolder = [System.IO.Path]::GetFullPath($DriverInput)
     } else {
         Write-StepWarn "Driver folder not found - driver injection disabled."
         $UseDriverInjection = $false
@@ -1374,9 +1389,10 @@ if (-not $script:IsAutoRun) {
 if ($IsoSourceChoice -eq "1") {
     Write-Host ""
     Write-StepSub "Preparing base ISO via $script:UupSummaryLabel..."
-    $IsoPath = Invoke-FetchUupDumpIso -CacheRoot $IsoCacheDir `
+    $IsoResult = Invoke-FetchUupDumpIso -CacheRoot $IsoCacheDir `
         -SearchQuery $script:UupSearchQuery -BuildRegex $script:UupBuildRegex `
         -AllowInsider $script:UupAllowInsider -Language "en-us" -Edition "professional"
+    $IsoPath = [string](@($IsoResult) | Where-Object { $_ -is [string] -and $_ -like "*.iso" } | Select-Object -Last 1)
     if ([string]::IsNullOrWhiteSpace($IsoPath) -or -not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) {
         Write-StepErr "Failed to obtain base ISO from UUP dump."
         Exit 1
@@ -1384,7 +1400,8 @@ if ($IsoSourceChoice -eq "1") {
 } elseif ($IsoSourceChoice -eq "2") {
     Write-Host ""
     Write-StepSub "Preparing lastest Windows 11 Official ISO from Microsoft..."
-    $IsoPath = Invoke-FetchMicrosoftOfficialIso -CacheRoot $IsoCacheDir -Language "English (United States)"
+    $IsoResult = Invoke-FetchMicrosoftOfficialIso -CacheRoot $IsoCacheDir -Language "English (United States)"
+    $IsoPath = [string](@($IsoResult) | Where-Object { $_ -is [string] -and $_ -like "*.iso" } | Select-Object -Last 1)
     if ([string]::IsNullOrWhiteSpace($IsoPath) -or -not (Test-Path -LiteralPath $IsoPath -PathType Leaf)) {
         Write-StepErr "Failed to obtain official Windows 11 26H2 ISO from Microsoft."
         Exit 1
@@ -2929,6 +2946,18 @@ if (-not [string]::IsNullOrWhiteSpace($FinalIsoDir) -and -not (Test-Path -Litera
     New-Item -ItemType Directory -Force -Path $FinalIsoDir | Out-Null
 }
 
+$BiosBoot = Join-Path $ExtractDir "boot\etfsboot.com"
+$UefiBoot = Join-Path $ExtractDir "efi\microsoft\boot\efisys.bin"
+if (-not (Test-Path -LiteralPath $BiosBoot -PathType Leaf) -or -not (Test-Path -LiteralPath $UefiBoot -PathType Leaf)) {
+    Write-StepErr "Required ISO boot sector files (etfsboot.com / efisys.bin) are missing in '$ExtractDir'."
+    Exit 1
+}
+
+if (Test-Path -LiteralPath $FinalISO -PathType Leaf) {
+    attrib.exe -R -H -S "$FinalISO" 2>$null | Out-Null
+    Remove-Item -LiteralPath $FinalISO -Force -ErrorAction SilentlyContinue
+}
+
 Write-StepSub "Building ISO image..."
 $BuildArgs = "-m -o -u2 -udfver102 -bootdata:2#p0,e,bboot\etfsboot.com#pEF,e,befi\microsoft\boot\efisys.bin `"$ExtractDir`" `"$FinalISO`""
 $Proc      = Start-Process -FilePath $OscdimgPath -ArgumentList $BuildArgs -WorkingDirectory $ExtractDir -Wait -NoNewWindow -PassThru
@@ -2940,10 +2969,10 @@ if ($Proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $FinalISO)) {
     $DeltaGb       = [Math]::Round(($FinalIsoBytes - $OriginalIsoBytes) / 1GB, 2)
     $DeltaLabel    = if ($DeltaGb -le 0) { "Saved $([Math]::Abs($DeltaGb)) GB" } else { "+$DeltaGb GB" }
     $ReportDelta   = if ($DeltaGb -le 0) { "$DeltaGb GB" } else { "+$DeltaGb GB" }
-    $Sha256Hash    = (Get-FileHash -Path $FinalISO -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Sha256Hash    = (Get-FileHash -LiteralPath $FinalISO -Algorithm SHA256).Hash.ToLowerInvariant()
     $IsoFileName   = Split-Path -Path $FinalISO -Leaf
 
-    "$Sha256Hash  $IsoFileName" | Out-File -FilePath "$FinalISO.sha256" -Encoding ASCII -Force
+    "$Sha256Hash  $IsoFileName" | Out-File -LiteralPath "$FinalISO.sha256" -Encoding ASCII -Force
 
     $RemovedAppx = [Math]::Max(0, $AppxScan.Count - $AfterAppx.Count)
     $RemovedFeat = [Math]::Max(0, $InstalledFeatures.Count - $AfterFeatures.Count)
@@ -2980,7 +3009,7 @@ if ($Proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $FinalISO)) {
         "===================================================="
     )
     $ReportPath = "$FinalISO.report.txt"
-    $ReportLines | Out-File -FilePath $ReportPath -Encoding UTF8 -Force
+    $ReportLines | Out-File -LiteralPath $ReportPath -Encoding UTF8 -Force
 
     $doneLine = ([string]$script:cH) * 48
     Write-Host ""
