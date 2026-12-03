@@ -187,23 +187,47 @@ jobs:
                   $buildList = @($rawBuilds.PSObject.Properties | ForEach-Object { $_.Value })
               }
 
+              $nonOsPattern = "OOBE Update|Dynamic Update|Cumulative Update|Servicing Stack|Setup|Safe OS|\.NET|Server|Feature on Demand|Language Pack|Malicious Software|Intelligence Update|Defender|Driver"
               $filtered = @(
                   $buildList | Where-Object {
                       $bNum   = [string]$_.build
                       $bTitle = [string]$_.title
                       $_.arch -eq "amd64" -and
-                      $bTitle -notmatch "Server|Feature on Demand|Language Pack|Dynamic Update|Cumulative Update" -and
+                      $bTitle -match "Windows 11" -and
+                      $bTitle -notmatch $nonOsPattern -and
                       (($bNum -match '^26300\.') -or ($bTitle -match '\(26300\.\d+\)'))
                   } | Sort-Object -Property created -Descending
               )
 
-              if ($filtered.Count -eq 0) {
-                  Write-Warning "No matching amd64 Windows 11 26H2 (26300.xxxxx) build returned by UUP dump API."
+              $latest = $null
+              $reqEd  = if ("${{ inputs.uup_edition }}") { "${{ inputs.uup_edition }}".Trim().ToLowerInvariant() } else { "professional" }
+              $reqLng = if ("${{ inputs.uup_lang }}")    { "${{ inputs.uup_lang }}".Trim().ToLowerInvariant() }    else { "en-us" }
+              foreach ($cand in ($filtered | Select-Object -First 8)) {
+                  try {
+                      $edUrl  = "https://api.uupdump.net/listeditions.php?lang=$reqLng&id=$($cand.uuid)"
+                      $edResp = Invoke-RestMethod -Uri $edUrl -Headers @{ "User-Agent" = "Mozilla/5.0" } -TimeoutSec 20 -ErrorAction Stop
+                      $edList = @()
+                      $rawEd  = $edResp.response.editionList
+                      if ($rawEd -is [System.Collections.IEnumerable] -and $rawEd -isnot [string]) {
+                          $edList = @($rawEd | ForEach-Object { ([string]$_).ToLowerInvariant() })
+                      } elseif ($null -ne $rawEd) {
+                          $edList = @($rawEd.PSObject.Properties | ForEach-Object { $_.Name.ToLowerInvariant() })
+                      }
+                      if ($edList -contains $reqEd) {
+                          $latest = $cand
+                          break
+                      }
+                  } catch {
+                      continue
+                  }
+                  Start-Sleep -Milliseconds 350
+              }
+
+              if (-not $latest) {
+                  Write-Warning "No full installable amd64 Windows 11 26H2 (26300.xxxxx) build returned by UUP dump API."
                   "should_build=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
                   exit 0
               }
-
-              $latest      = $filtered[0]
               $targetId    = [string]$latest.uuid
               $targetTitle = [string]$latest.title
               $fullBuild   = ([string]$latest.build) -replace '[^0-9\.]', ''
@@ -223,6 +247,7 @@ jobs:
               } catch {}
           }
 
+          Write-Host "Matched UUP Build : $targetTitle ($fullBuild) [ID: $targetId]"
           "should_build=true"          | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "script_version=$scriptVer"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "uup_id=$targetId"           | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -268,6 +293,11 @@ jobs:
             -X POST -H "Content-Type: application/x-www-form-urlencoded" `
             -d "autodl=2&updates=1&cleanup=1" -o "$zipPath" "$dlUrl"
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipPath) -or ((Get-Item -LiteralPath $zipPath).Length -lt 2048)) {
+              & curl.exe -sS -L --fail --retry 3 --retry-delay 5 -A "Mozilla/5.0" `
+                -X POST -H "Content-Type: application/x-www-form-urlencoded" `
+                -d "autodl=2" -o "$zipPath" "$dlUrl"
+          }
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipPath) -or ((Get-Item -LiteralPath $zipPath).Length -lt 2048)) {
               throw "Failed to fetch UUP dump ZIP package for ID '$id'."
           }
 
@@ -287,18 +317,18 @@ jobs:
               Set-Content -LiteralPath $cfgFile -Value $cfg -Encoding ASCII
           }
 
-          $cmdFile = Join-Path $uupDir "uup_download_windows.cmd"
-          if (Test-Path -LiteralPath $cmdFile) {
-              $cmdText = Get-Content -LiteralPath $cmdFile -Raw
+          Get-ChildItem -LiteralPath $uupDir -Filter "*.cmd" -File -ErrorAction SilentlyContinue | ForEach-Object {
+              $cmdText = Get-Content -LiteralPath $_.FullName -Raw
               $cmdText = [regex]::Replace($cmdText, '(?im)^([ \t]*)pause\b', '$1rem pause')
-              Set-Content -LiteralPath $cmdFile -Value $cmdText -Encoding ASCII
+              Set-Content -LiteralPath $_.FullName -Value $cmdText -Encoding ASCII
           }
 
-          cmd.exe /c "echo.| uup_download_windows.cmd"
+          & cmd.exe /c "echo.| uup_download_windows.cmd"
 
-          $builtIso = Get-ChildItem -LiteralPath $uupDir -Filter "*.iso" -File | Select-Object -First 1
-          if (-not $builtIso) {
-              throw "Base Windows ISO was not generated by UUP dump."
+          $builtIso = Get-ChildItem -LiteralPath $uupDir -Recurse -Filter "*.iso" -File -ErrorAction SilentlyContinue |
+              Sort-Object Length -Descending | Select-Object -First 1
+          if (-not $builtIso -or $builtIso.Length -lt 3GB) {
+              throw "Base Windows ISO was not generated (or is smaller than 3 GB) by UUP dump."
           }
 
           Move-Item -LiteralPath $builtIso.FullName -Destination "C:\BaseWindows.iso" -Force
@@ -382,9 +412,9 @@ jobs:
           if ($useBypass)                               { $argsList += "-HardwareBypass" }
           if ("${{ inputs.enable_netfx3 }}" -eq "true") { $argsList += "-NetFx3" }
 
-          $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argsList -Wait -NoNewWindow -PassThru
-          if ($proc.ExitCode -ne 0) {
-              throw "Nautilus Experimental builder exited with code $($proc.ExitCode)."
+          & powershell.exe @argsList
+          if ($LASTEXITCODE -ne 0) {
+              throw "Nautilus Experimental builder exited with code $LASTEXITCODE."
           }
 
           Remove-Item -LiteralPath "C:\BaseWindows.iso" -Force -ErrorAction SilentlyContinue
