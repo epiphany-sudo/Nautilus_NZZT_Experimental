@@ -276,8 +276,10 @@ jobs:
 
       - name: Download UUP files via aria2c & compile base ISO
         if: steps.check_build.outputs.should_build == 'true'
-        shell: pwsh
+        shell: powershell
         run: |
+          # Ensure clean Windows PowerShell 5.1 PSModulePath so UUP dump's get_aria2.ps1 finds Get-FileHash
+          $env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
           $uupDir = "C:\UUPWork"
           New-Item -ItemType Directory -Force -Path $uupDir | Out-Null
           Set-Location $uupDir
@@ -317,9 +319,9 @@ jobs:
               Set-Content -LiteralPath $cfgFile -Value $cfg -Encoding ASCII
           }
 
-          Get-ChildItem -LiteralPath $uupDir -Filter "*.cmd" -File -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -LiteralPath $uupDir -Recurse -Filter "*.cmd" -File -ErrorAction SilentlyContinue | ForEach-Object {
               $cmdText = Get-Content -LiteralPath $_.FullName -Raw
-              $cmdText = [regex]::Replace($cmdText, '(?im)^([ \t]*)pause\b', '$1rem pause')
+              $cmdText = [regex]::Replace($cmdText, '(?im)^([ \t]*)pause\b', '$1ver>nul')
               Set-Content -LiteralPath $_.FullName -Value $cmdText -Encoding ASCII
           }
 
