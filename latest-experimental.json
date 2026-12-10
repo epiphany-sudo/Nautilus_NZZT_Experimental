@@ -1,0 +1,11 @@
+{
+  "script_version": "2.0.1",
+  "build_number": 1,
+  "windows_build": "26300.10248",
+  "drive_folder": "Nautilus_Experimental/10-12-2026 - 1",
+  "iso_filename": "nautilus_experimental_build1_26300.iso",
+  "sha256": "8cad224319491ce3d4d2e2cd287b17e86b87b46246d384a753b836d01e2afb72",
+  "uup_title": "Windows 11, version 26H2 (26300.10248)",
+  "uup_id": "ece31378-7abf-486e-8e0a-22629c1b9982",
+  "built_utc": "2026-12-10T13:33:52Z"
+}
