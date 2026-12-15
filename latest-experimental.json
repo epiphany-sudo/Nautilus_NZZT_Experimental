@@ -1,11 +1,11 @@
 {
   "script_version": "2.0.1",
-  "build_number": 2,
-  "windows_build": "26300.10253",
-  "drive_folder": "Nautilus_Experimental/12-12-2026",
-  "iso_filename": "nautilus_experimental_build2_26300.iso",
-  "sha256": "260ba258dddf2a91c3d0fb55426be695eea92d64ea4c0d942b8c53a1dc9534d2",
-  "uup_title": "Windows 11, version 26H2 (26300.10253)",
-  "uup_id": "bab760b5-2105-4bd9-ab02-ea89b4f03f2e",
-  "built_utc": "2026-12-12T14:23:36Z"
+  "build_number": 3,
+  "windows_build": "26300.9168",
+  "drive_folder": "Nautilus_Experimental/16-12-2026",
+  "iso_filename": "nautilus_experimental_build3_26300.iso",
+  "sha256": "d309e00035e2ac845cd18322f8c3b25674f135d4c2d7330dbc308deb1ed21fd0",
+  "uup_title": "Windows 11, version 26H2 (26300.9168)",
+  "uup_id": "b7ecd7ba-2add-4113-9f05-6dafe25773b2",
+  "built_utc": "2026-12-15T19:13:40Z"
 }
